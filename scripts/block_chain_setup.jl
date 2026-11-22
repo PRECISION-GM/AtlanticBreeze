@@ -250,7 +250,14 @@ put_r!(d, h) =
     end
 
 # Native reference from the saved window IC: radiation initialized at iteration 0 by the restore sequence.
+# Sun for the window-start radiation solve. "window" (default): cos(zenith) at t0, as window_gradient.jl and
+# observation_sensitivity.jl (FixedCosineZenith built with the step-1 value). "legacy": the construction value
+# 0.5 used by block_chain.jl up to 0715c9c (20041 and earlier). The legacy IC fluxes gave a different MA30
+# J than window_gradient.jl from the same window state (20282/20297 vs 20295/20296).
+IC_SUN = get(ENV, "ATLANTIC_IC_SUN", "window")
+IC_SUN in ("window", "legacy") || error("ATLANTIC_IC_SUN must be window or legacy")
 function native_ic!(m)
+    IC_SUN == "window" && (cos_zenith_array(m) .= cosz_block(1)[1])
     for (name, f) in pairs(prognostic_fields(m))
         interior(f) .= on_architecture(GPU(), saved.fields[String(name)])
     end
@@ -301,6 +308,7 @@ function native_chain(x; restart = false)
 end
 results = Dict{String,Any}(
     "block1_Gn" => G1_MODE,
+    "ic_sun" => IC_SUN,
     "nx" => nx,
     "B" => B,
     "nb" => nb,

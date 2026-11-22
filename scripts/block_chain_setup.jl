@@ -85,10 +85,13 @@ input_series_of(m) = (;
 )
 fterm(m, name, i) = getfield(getfield(getproperty(m.forcing, name), 1)[i], 1)
 
+# The construction cosz persists into the first radiation interval (the IC restore does not refresh the
+# build-time radiative fluxes), so build with the window-start value as window_gradient.jl does (probe 20411).
 function make(arch)
+    c1 = cosz_block(1)[1]
     sp =
-        arch isa ReactantState ? FixedCosineZenith(Reactant.to_rarray(fill(0.5, nx, nx))) :
-        FixedCosineZenith(on_architecture(GPU(), fill(0.5, nx, nx)))
+        arch isa ReactantState ? FixedCosineZenith(Reactant.to_rarray(fill(c1, nx, nx))) :
+        FixedCosineZenith(on_architecture(GPU(), fill(c1, nx, nx)))
     f =
         () -> CUDA.@allowscalar make_case(
             input;

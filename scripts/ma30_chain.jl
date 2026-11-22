@@ -1,0 +1,445 @@
+# Gradient of the 13:30–15:00 UTC MA30 LWP+DWP objective with respect to the native interior forcing arrays
+# (forcing.csv dT/dt, dq/dt, w_ls, ug, vg at every model level and active forcing knot), from the chained
+# compiled block VJP validated by block_chain.jl (20041), with one compiled executable reused for every block.
+#
+# Objective (as window_gradient.jl and observation_sensitivity.jl):
+#   J = J_LWP + J_DWP,  J_LWP = mean(((MA30 LWP − paper) / 100 g m⁻²)²),  J_DWP = mean(((MA30 DWP − paper) / 1 g m⁻²)²)
+# over fixed masks: h ≥ 12.5 UTC, MA30 support ≥ 95 % with no bridged gaps > 2 min, finite targets and finite
+# baseline DWP. DWP is the rain path below the cloud base on the centre transect, with the cloud base of each
+# column and record frozen at the native baseline (conditional, frozen-mask derivative).
+# J is quadratic in the one-minute records and every record is linear in one block output (domain LWP, rain
+# transect), so the reverse pass is seeded per block with ∂J_LWP/∂record and ∂J_DWP/∂record at the baseline.
+# The two components are separate reverse sweeps through the same executable, and dJ = dJ_LWP + dJ_DWP.
+#
+# Scope: fixed native-spinup window IC (spinup dependence excluded); for split-explicit dynamics the native
+# window-start Gⁿ (ATLANTIC_G1=frozen: the input sensitivity through the first stage-1 tendency is excluded);
+# SST prescribed. This is not the full derivative of the observation loss with respect to the forcing.
+#
+# Phases (ATLANTIC_PHASES, comma list):
+#   N   native baseline: records, frozen cloud base, masks, seeds, J components (always run), and with
+#       ATLANTIC_RESTART_CHECK=true a native one-minute restart check at the first, middle and last minute;
+#   FD  native directional central differences of J_LWP, J_DWP and J (ATLANTIC_FD_FIELDS, ATLANTIC_FD_EPS);
+#   P2  compiled/native parity: continuous lockstep over ATLANTIC_P2_STEPS blocks and reloaded single blocks
+#       at the start of the minutes in ATLANTIC_P2_MINUTES; gate at ATLANTIC_PARITY_TOL / ATLANTIC_RECORD_TOL;
+#   P3  reverse sweeps (stub dry run of the whole reverse code path on the last minute before the VJP compile),
+#       reseed check (combined seed = LWP + DWP seeds) and repeat check on the last minute, then AD vs FD.
+# ATLANTIC_BLOCK × ATLANTIC_BLOCKS steps of 1 s make the window; ATLANTIC_BLOCK must divide 60.
+# Every compiled pattern named in cse_excluded_passes.txt is removed through Reactant.CompileOptions
+# (excluded_passes); the standalone MLIR cse pass is kept (19859/20041).
+#
+# Outputs (ATLANTIC_OUTPUT): ma30_chain.toml (metadata, checks, timings, FD and AD directional values),
+# ma30_baseline.jls (records, masks, frozen base, seeds), input_gradient.nc and input_gradient.jls (P3).
+include("block_chain_setup.jl")
+using NCDatasets
+using Statistics: mean
+
+phases = String.(split(get(ENV, "ATLANTIC_PHASES", "N"), ","))
+per_record = round(Int, 60 / (B * dt))
+(per_record * B * dt == 60 && nb % per_record == 0) ||
+    error("ATLANTIC_BLOCK × dt must divide 60 s and ATLANTIC_BLOCKS must cover whole minutes")
+minutes = nb ÷ per_record
+nrec = minutes + 1
+record_block(n) = (n - 1) * per_record          # block ending at record n (record 1 is the window start)
+targets = get(ENV, "ATLANTIC_TARGETS", joinpath(homedir(), "AtlanticBreeze-data", "paper-gradient-targets"))
+utc(t) = 11.5 + t / 3600                        # as observation_sensitivity.jl and window_gradient.jl
+jt = nx ÷ 2                                     # centre transect, as rain_of
+results["objective"] = "ma30"
+results["minutes"] = minutes
+results["per_record"] = per_record
+results["phases"] = phases
+save_ma30() = open(io -> TOML.print(io, results), joinpath(output, "ma30_chain.toml"), "w")
+
+# ---- fixed observation operators (copied from window_gradient.jl) ----
+paper_lwp = readcsv(joinpath(targets, "paper_fig2_physical_digitized.csv"))
+paper_lwp = paper_lwp[(paper_lwp[:, 1] .> 0.1) .& (paper_lwp[:, 1] .< 23.7), :]
+paper_dwp = readcsv(joinpath(targets, "paper_dwp_pixel_trace.csv"))
+function moving(x, y, centres, width)
+    result = fill(NaN, length(centres))
+    for (j, c) in enumerate(centres)
+        a = c - width / 2
+        b = c + width / 2
+        integ = 0.0
+        covered = 0.0
+        (a < x[1] || b > x[end]) && continue
+        for i = 1:(length(x)-1)
+            isfinite(y[i]) && isfinite(y[i+1]) && x[i+1] - x[i] <= 2 / 60 + 1e-8 || continue
+            lo = max(a, x[i])
+            hi = min(b, x[i+1])
+            hi > lo || continue
+            yl = y[i] + (y[i+1] - y[i]) * (lo - x[i]) / (x[i+1] - x[i])
+            yh = y[i] + (y[i+1] - y[i]) * (hi - x[i]) / (x[i+1] - x[i])
+            integ += (yl + yh) / 2 * (hi - lo)
+            covered += hi - lo
+        end
+        covered >= 0.95width && (result[j] = integ / covered)
+    end
+    return result
+end
+h = utc.(t0 .+ 60 .* (0:minutes))
+M = reduce(hcat, [moving(h, Float64.(1:nrec .== n), h, 0.5) for n = 1:nrec])
+obs_L = moving(paper_lwp[:, 1], paper_lwp[:, 2], h, 0.5)
+obs_D = moving(paper_dwp[:, 1], paper_dwp[:, 2], h, 0.5)
+supported = vec(all(isfinite, M; dims = 2))
+
+# ---- native records ----
+device_lwp_weights = on_n(lwp_weights)
+copy_tendencies(m) =
+    is_split(m) ? NamedTuple{keys(Gn(m))}(Tuple(copy(parent(g)) for g in values(Gn(m)))) : NamedTuple()
+checkpoint_tendencies(s, m) =
+    is_split(m) ? NamedTuple{keys(Gn(m))}(Tuple(on_n(s.G[n]) for n in keys(Gn(m)))) : NamedTuple()
+function cloud_base(m)
+    qc = Array(interior(m.microphysical_fields.ρqᶜˡ))[:, jt, :] ./ reshape(native.density, 1, :)
+    return [something(findfirst(>(1e-5), qc[i, :]), 0) for i = 1:nx]
+end
+
+# Native chain from the window IC with the same block entry as the compiled block. Returns the one-minute
+# records, optionally the cloud base at every record and the carried checkpoint at every record.
+function native_records(x; bases = false, checkpoints = false)
+    m = native_model
+    native_ic!(m)
+    lwp = [Float64(lwp_of(m, device_lwp_weights))]
+    rain = [Array(rain_of(m))]
+    base = bases ? [cloud_base(m)] : Vector{Int}[]
+    saved_checkpoints = checkpoints ? [snapshot(m)] : typeof(snapshot(m))[]
+    xd = on_n(x)
+    for b = 1:nb
+        L, R = block_primal(m, copy_tendencies(m), xd, native_block_inputs(b), dt)
+        if b % per_record == 0
+            push!(lwp, Float64(L))
+            push!(rain, Array(R))
+            bases && push!(base, cloud_base(m))
+            checkpoints && push!(saved_checkpoints, snapshot(m))
+        end
+    end
+    return (; lwp, rain, base, checkpoints = saved_checkpoints)
+end
+
+# ---- baseline: frozen cloud base, masks, DWP weights, objective ----
+# Record checkpoints (host memory ≈ nrec carried states) are kept for P3 and for the minute-restart check.
+restart_check = get(ENV, "ATLANTIC_RESTART_CHECK", "false") == "true"
+baseline_s = @elapsed baseline =
+    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || restart_check)
+frozen = reduce(hcat, baseline.base)                       # nx × nrec
+ncols = [count(>(0), frozen[:, n]) for n = 1:nrec]
+dwp_weights = zeros(nx, nz, nrec)   # per record: 1000 dz_k for k below the frozen base, / number of cloudy columns
+for n = 1:nrec, i = 1:nx
+    b = frozen[i, n]
+    (b > 0 && ncols[n] > 0) || continue
+    dwp_weights[i, 1:(b-1), n] .= 1000 .* dz[1:(b-1)] ./ ncols[n]
+end
+dwp_records(rain) = [ncols[n] > 0 ? sum(rain[n] .* dwp_weights[:, :, n]) : NaN for n = 1:nrec]
+apply_M(y) = [supported[n] ? sum(M[n, :] .* y) : NaN for n = 1:nrec]
+L_mask = supported .& isfinite.(obs_L) .& (h .>= 12.5)
+D_mask = L_mask .& isfinite.(obs_D) .& isfinite.(apply_M(dwp_records(baseline.rain)))
+ML = M[L_mask, :]
+MD = M[D_mask, :]
+function objective(r)
+    rL = (ML * r.lwp .- obs_L[L_mask]) ./ 100
+    rD = MD * replace(dwp_records(r.rain), NaN => 0.0) .- obs_D[D_mask]
+    return (; J_LWP = mean(rL .^ 2), J_DWP = mean(rD .^ 2))
+end
+J_baseline = objective(baseline)
+# Seeds: ∂J_LWP/∂(record LWP) and ∂J_DWP/∂(record DWP) at the baseline (J is quadratic in the records).
+seed_L = (2 / count(L_mask)) .* (ML' * ((ML * baseline.lwp .- obs_L[L_mask]) ./ 100)) ./ 100
+seed_D = (2 / count(D_mask)) .* (MD' * (MD * replace(dwp_records(baseline.rain), NaN => 0.0) .- obs_D[D_mask]))
+record_of_block(b) = b % per_record == 0 ? b ÷ per_record + 1 : 0
+function block_seed(b, component)
+    n = record_of_block(b)
+    n == 0 && return (0.0, zeros(nx, nz))
+    gL = component in (:LWP, :J) ? seed_L[n] : 0.0
+    gD = component in (:DWP, :J) ? seed_D[n] .* dwp_weights[:, :, n] : zeros(nx, nz)
+    return (gL, gD)
+end
+# The seed of record 1 (window start) does not reach the controls; it is reported, not propagated.
+results["baseline_native_s"] = baseline_s
+results["J_LWP"] = J_baseline.J_LWP
+results["J_DWP"] = J_baseline.J_DWP
+results["J"] = J_baseline.J_LWP + J_baseline.J_DWP
+results["nL"] = count(L_mask)
+results["nD"] = count(D_mask)
+results["utc_scored"] = [minimum(h[L_mask]), maximum(h[L_mask])]
+results["record_utc"] = h
+results["window_utc"] = [h[1], h[end]]
+results["seed_record1_LWP_DWP"] = [seed_L[1], seed_D[1]]
+results["mask_definition"] = "h >= 12.5 UTC, MA30 (0.5 h) support >= 95% without bridged gaps > 2 min, finite paper targets, finite baseline MA30 DWP; frozen per-column cloud base (qc > 1e-5 kg/kg) on transect j = nx÷2"
+results["scope"] = "frozen-mask conditional derivative of the 13:30-15:00 UTC MA30 LWP+DWP objective; fixed native-spinup window IC (spinup dependence excluded); window-start Gn frozen for split ($(G1_MODE)); SST prescribed"
+save_ma30()
+serialize(
+    joinpath(output, "ma30_baseline.jls"),
+    (; baseline.lwp, baseline.rain, frozen, L_mask, D_mask, obs_L, obs_D, M, h, seed_L, seed_D, dwp_weights, J_baseline),
+)
+note("native MA30 baseline"; baseline_s, J_baseline, nL = count(L_mask), nD = count(D_mask))
+println("PHASE N J_LWP=$(J_baseline.J_LWP) J_DWP=$(J_baseline.J_DWP) J=$(results["J"]) nL=$(count(L_mask)) nD=$(count(D_mask))")
+
+# Minute-restart check: from the checkpoint at record k, rerun one minute natively and compare with record k+1.
+function minute_entries(k)
+    m = native_model
+    entries = [baseline.checkpoints[k]]
+    load!(m, baseline.checkpoints[k], put_native!)
+    G = checkpoint_tendencies(baseline.checkpoints[k], m)
+    xd = on_n(zeros(number_of_controls))
+    for j = 1:per_record
+        block_primal(m, G, xd, native_block_inputs((k - 1) * per_record + j), dt)
+        G = copy_tendencies(m)
+        j < per_record && push!(entries, snapshot(m))
+    end
+    return entries, compare_checkpoints(snapshot(m), baseline.checkpoints[k+1])
+end
+if restart_check
+    for k in unique([1, (minutes + 1) ÷ 2, minutes])
+        _, c = minute_entries(k)
+        results["N_minute_restart_$(k)"] = Dict("state_worst_rel" => c.worst_state, "tendency_worst_rel" => c.worst_tendency, "finite" => c.all_finite)
+        println("PHASE N minute $k native restart vs continuous: ", summary_line(c))
+    end
+    save_ma30()
+end
+
+# ---- native directional finite differences ----
+fd = Dict{String,Any}()
+if "FD" in phases
+    fd_fields = String.(split(get(ENV, "ATLANTIC_FD_FIELDS", join(fields_in, ",")), ","))
+    for f in fd_fields, ε in parse.(Float64, split(get(ENV, "ATLANTIC_FD_EPS", "1,0.3,0.1,0.03"), ","))
+        v = direction(f)
+        seconds = @elapsed begin
+            Jp = objective(native_records(ε .* v))
+            Jm = objective(native_records(-ε .* v))
+        end
+        dL = (Jp.J_LWP - Jm.J_LWP) / 2ε
+        dD = (Jp.J_DWP - Jm.J_DWP) / 2ε
+        fd["$f:$ε"] = Dict("dJ_LWP" => dL, "dJ_DWP" => dD, "dJ" => dL + dD, "seconds" => seconds)
+        results["FD"] = fd
+        save_ma30()
+        println("PHASE FD $f:$ε dJ_LWP=$dL dJ_DWP=$dD dJ=$(dL + dD) seconds=$seconds")
+    end
+end
+("P2" in phases || "P3" in phases) || (println("MA30_CHAIN_DONE (native)"); exit())
+
+# ---- compiled side ----
+x0 = zeros(number_of_controls)
+include("block_chain_reactant.jl")
+const CSE_EXCLUDED = String.(split(strip(read(joinpath(@__DIR__, "cse_excluded_passes.txt"), String))))
+opts = Reactant.CompileOptions(
+    raise = true,
+    raise_first = true,
+    sync = true,
+    excluded_passes = vcat(["concat_insert_dim_elementwise"], CSE_EXCLUDED),
+)
+let passes = Reactant.Compiler.optimization_passes(opts)
+    occursin("cse_", passes) && error("a cse_* pattern survived excluded_passes")
+    occursin(",cse,", passes) || error("standalone cse pass missing")
+    results["excluded_passes"] = opts.excluded_passes
+end
+results["reactant_build_s"] = build
+load_compiled!(s) = (
+    load!(reactant_model, s, put_r!);
+    is_split(reactant_model) && foreach(n -> put_r!(reactant_tendencies[n], s.G[n]), keys(reactant_tendencies))
+)
+record_relative(a, b) = maximum(abs.(a .- b)) / max(maximum(abs.(b)), eps())
+
+pc = @elapsed cprimal = with_large_stack(
+    () -> Reactant.@compile compile_options = opts block_primal(
+        reactant_model, reactant_tendencies, reactant_controls, reactant_block_inputs(1), dt,
+    )
+)
+results["primal_compile_s"] = pc
+save_ma30()
+note("compiled block primal"; pc)
+
+# Continuous lockstep from the window IC: native and compiled chains advance block by block, each carrying its
+# own state (and Gⁿ), compared at every block end.
+function lockstep!(steps)
+    m = native_model
+    native_ic!(m)
+    load_compiled!(snapshot(m))
+    xd = on_n(x0)
+    for b = 1:steps
+        Ln, Rn = block_primal(m, copy_tendencies(m), xd, native_block_inputs(b), dt)
+        b > 1 && is_split(reactant_model) &&
+            foreach(n -> put_r!(reactant_tendencies[n], Array(parent(Gn(reactant_model)[n]))), keys(reactant_tendencies))
+        tb = @elapsed (L, R) = cprimal(reactant_model, reactant_tendencies, reactant_controls, reactant_block_inputs(b), dt)
+        c = compare_checkpoints(snapshot(reactant_model), snapshot(m))
+        rel_L = abs(Float64(L) - Float64(Ln)) / max(abs(Float64(Ln)), eps())
+        rel_R = record_relative(Array(R), Array(Rn))
+        results["P2_continuous_block$(b)"] = Dict(
+            "lwp_rel" => rel_L, "rain_rel" => rel_R, "state_worst_rel" => c.worst_state,
+            "tendency_worst_rel" => c.worst_tendency, "exec_s" => tb,
+            "finite" => c.all_finite && isfinite(Float64(L)) && all(isfinite, Array(R)),
+        )
+        (b <= 3 || b % 30 == 0 || b == steps) &&
+            println("PHASE P2c block $b compiled continuous vs native: lwp_rel=$rel_L rain_rel=$rel_R ", summary_line(c), " exec_s=$tb")
+    end
+    save_ma30()
+end
+# Reloaded single blocks at the start of the given minutes (needs the record checkpoints).
+function reloaded!(minute_list)
+    m = native_model
+    xd = on_n(x0)
+    for k in minute_list
+        b = (k - 1) * per_record + 1
+        s = baseline.checkpoints[k]
+        load!(m, s, put_native!)
+        Ln, Rn = block_primal(m, checkpoint_tendencies(s, m), xd, native_block_inputs(b), dt)
+        load_compiled!(s)
+        (L, R) = cprimal(reactant_model, reactant_tendencies, reactant_controls, reactant_block_inputs(b), dt)
+        c = compare_checkpoints(snapshot(reactant_model), snapshot(m))
+        rel_L = abs(Float64(L) - Float64(Ln)) / max(abs(Float64(Ln)), eps())
+        rel_R = record_relative(Array(R), Array(Rn))
+        results["P2_block$(b)"] = Dict(
+            "lwp_rel" => rel_L, "rain_rel" => rel_R, "state_worst_rel" => c.worst_state,
+            "tendency_worst_rel" => c.worst_tendency,
+            "finite" => c.all_finite && isfinite(Float64(L)) && all(isfinite, Array(R)),
+        )
+        println("PHASE P2 block $b (minute $k start, reloaded) compiled vs native: lwp_rel=$rel_L rain_rel=$rel_R ", summary_line(c))
+    end
+    save_ma30()
+end
+lockstep!(min(nb, parse(Int, get(ENV, "ATLANTIC_P2_STEPS", "120"))))
+"P3" in phases && reloaded!(parse.(Int, split(get(ENV, "ATLANTIC_P2_MINUTES", "$((minutes + 1) ÷ 2),$minutes"), ",")))
+
+parity_tolerance = parse(Float64, get(ENV, "ATLANTIC_PARITY_TOL", "1e-8"))
+record_tolerance = parse(Float64, get(ENV, "ATLANTIC_RECORD_TOL", "1e-8"))
+parity_entries = [v for (k, v) in results if startswith(k, "P2_block") || startswith(k, "P2_continuous_block")]
+parity_passed = !isempty(parity_entries) && all(
+    e["finite"] && e["state_worst_rel"] <= parity_tolerance && e["tendency_worst_rel"] <= parity_tolerance &&
+    e["lwp_rel"] <= record_tolerance && e["rain_rel"] <= record_tolerance for e in parity_entries
+)
+results["parity_tolerance"] = parity_tolerance
+results["record_tolerance"] = record_tolerance
+results["parity_gate_passed"] = parity_passed
+save_ma30()
+println("PHASE GATE parity_passed=$parity_passed tolerance=$parity_tolerance")
+("P3" in phases && parity_passed) || (println("MA30_CHAIN_DONE (no reverse)"); exit())
+
+# ---- reverse sweeps ----
+model_adjoint = Enzyme.make_zero(reactant_model)
+tendency_adjoint = is_split(reactant_model) ? map(g -> on_r(zeros(size(parent(g)))), reactant_tendencies) : NamedTuple()
+adjoint_of_carried() = (;
+    state = NamedTuple{keys(carried(reactant_model))}(
+        Tuple(on_r(Array(interior(f))) for f in values(carried(model_adjoint))),
+    ),
+    G = is_split(reactant_model) ?
+        NamedTuple{keys(tendency_adjoint)}(Tuple(on_r(Array(parent(g))) for g in values(tendency_adjoint))) :
+        NamedTuple(),
+)
+host(λ) = (; state = map(Array, λ.state), G = map(Array, λ.G))
+relative_tree(a, b) = maximum(
+    maximum(abs.(x .- y)) / max(maximum(abs.(y)), eps()) for (x, y) in zip((values(a.state)..., values(a.G)...), (values(b.state)..., values(b.G)...))
+)
+sum_tree(a, b) = (; state = map(+, a.state, b.state), G = map(+, a.G, b.G))
+
+# Reverse through `minute_list` (descending), one VJP per block and component, from the native entry states
+# recomputed per minute. `vjp` is the compiled VJP or, for the dry run, a stub with the same signature.
+# Returns the accumulated control gradients and the adjoint carried into the earliest block.
+function reverse_sweeps(vjp, minute_list, components; λ_start = nothing, checks = false)
+    grad = Dict(c => zeros(number_of_controls) for c in components)
+    λ = Dict(c => (λ_start === nothing ? λ0 : λ_start[c]) for c in components)
+    exec = Float64[]
+    for k in minute_list
+        entries, restart = minute_entries(k)
+        results["P3_minute_restart_worst"] = max(get(results, "P3_minute_restart_worst", 0.0), restart.worst_state, restart.worst_tendency)
+        for j = per_record:-1:1
+            b = (k - 1) * per_record + j
+            for c in components
+                load_compiled!(entries[j])
+                gL, gD = block_seed(b, c)
+                t = @elapsed begin
+                    vjp(reactant_model, model_adjoint, reactant_tendencies, tendency_adjoint, reactant_controls,
+                        control_adjoint, reactant_block_inputs(b, gL, gD), λ[c], dt)
+                    g = Array(control_adjoint)          # synchronizes
+                end
+                push!(exec, t)
+                if checks && c == first(components) && j == per_record
+                    load_compiled!(entries[j])
+                    vjp(reactant_model, model_adjoint, reactant_tendencies, tendency_adjoint, reactant_controls,
+                        control_adjoint, reactant_block_inputs(b, gL, gD), λ[c], dt)
+                    results["P3_repeat_block_bitwise"] = Array(control_adjoint) == g
+                    results["P3_repeat_block_max_abs"] = maximum(abs.(Array(control_adjoint) .- g))
+                end
+                grad[c] .+= g
+                λ[c] = adjoint_of_carried()
+            end
+        end
+    end
+    return grad, λ, exec
+end
+
+# Stub dry run of the reverse code path (last minute) before the VJP compile: catches harness errors cheaply.
+stub_vjp(args...) = nothing
+dry = @elapsed reverse_sweeps(stub_vjp, [minutes], (:LWP, :DWP); checks = true)
+delete!(results, "P3_repeat_block_bitwise"); delete!(results, "P3_repeat_block_max_abs")
+results["P3_dry_run_s"] = dry
+save_ma30()
+note("reverse dry run passed"; dry)
+
+vc = @elapsed cvjp = with_large_stack(
+    () -> Reactant.@compile compile_options = opts vjp!(
+        reactant_model, model_adjoint, reactant_tendencies, tendency_adjoint, reactant_controls, control_adjoint,
+        reactant_block_inputs(1, 1.0, aD[1]), λ0, dt,
+    )
+)
+results["vjp_compile_s"] = vc
+save_ma30()
+note("compiled block VJP"; vc)
+
+# Last minute: reseed check (combined seed against the sum of the component sweeps) and repeat check.
+last_s = @elapsed g_last, λ_last, exec_last = reverse_sweeps(cvjp, [minutes], (:LWP, :DWP, :J); checks = true)
+results["P3_reseed_gradient_rel"] = record_relative(g_last[:LWP] .+ g_last[:DWP], g_last[:J])
+results["P3_reseed_adjoint_rel"] = relative_tree(sum_tree(host(λ_last[:LWP]), host(λ_last[:DWP])), host(λ_last[:J]))
+results["P3_last_minute_s"] = last_s
+save_ma30()
+println("PHASE P3 last minute: reseed gradient rel=$(results["P3_reseed_gradient_rel"]) adjoint rel=$(results["P3_reseed_adjoint_rel"]) repeat bitwise=$(results["P3_repeat_block_bitwise"])")
+rest_s = @elapsed g_rest, _, exec_rest = reverse_sweeps(
+    cvjp, (minutes-1):-1:1, (:LWP, :DWP);
+    λ_start = Dict(:LWP => λ_last[:LWP], :DWP => λ_last[:DWP]),
+)
+gL = g_last[:LWP] .+ g_rest[:LWP]
+gD = g_last[:DWP] .+ g_rest[:DWP]
+g = gL .+ gD
+exec = vcat(exec_last, exec_rest)
+results["P3_reverse_s"] = last_s + rest_s
+results["P3_vjp_exec_first_s"] = exec[1]
+results["P3_vjp_exec_warm_median_s"] = sort(exec[2:end])[cld(length(exec) - 1, 2)]
+results["P3_vjp_exec_warm_max_s"] = maximum(exec[2:end])
+results["P3_vjp_executions"] = length(exec)
+results["gradient_finite_nonzero"] = all(isfinite, g) && any(!iszero, g)
+cmp = Dict{String,Any}()
+for (key, s) in fd
+    v = direction(String(split(key, ":")[1]))
+    ad = Dict("dJ_LWP" => sum(gL .* v), "dJ_DWP" => sum(gD .* v), "dJ" => sum(g .* v))
+    cmp[key] = Dict(n => Dict("fd" => s[n], "ad" => ad[n], "rel" => abs(ad[n] - s[n]) / max(abs(s[n]), abs(ad[n]), eps()))
+                    for n in ("dJ_LWP", "dJ_DWP", "dJ"))
+    println("PHASE P3 $key ", join(("$n fd=$(s[n]) ad=$(ad[n]) rel=$(cmp[key][n]["rel"])" for n in ("dJ_LWP", "dJ_DWP", "dJ")), " | "))
+end
+results["P3_fd_vs_ad"] = cmp
+ad_directional = Dict(f => Dict("dJ_LWP" => sum(gL .* direction(f)), "dJ_DWP" => sum(gD .* direction(f)), "dJ" => sum(g .* direction(f))) for f in fields_in)
+results["P3_ad_directional"] = ad_directional
+save_ma30()
+
+# ---- persisted gradients ----
+knot_times = Float64.(ftimes[active])
+serialize(joinpath(output, "input_gradient.jls"), (; dJ = g, dJ_LWP = gL, dJ_DWP = gD, fields = fields_in, z = zc, knot_times, units = INPUT_UNITS, scope = results["scope"]))
+NCDatasets.NCDataset(joinpath(output, "input_gradient.nc"), "c") do ds
+    ds.attrib["scope"] = results["scope"]
+    ds.attrib["objective"] = "J = J_LWP + J_DWP, J_LWP = mean(((MA30 LWP - paper)/100 g m-2)^2), J_DWP = mean(((MA30 DWP - paper)/1 g m-2)^2), frozen masks, nL=$(count(L_mask)) nD=$(count(D_mask)), window $(h[1])-$(h[end]) UTC"
+    ds.attrib["J_LWP"] = J_baseline.J_LWP
+    ds.attrib["J_DWP"] = J_baseline.J_DWP
+    ds.attrib["dynamics"] = string(native.dynamics)
+    ds.attrib["commit"] = get(ENV, "ATLANTIC_COMMIT", "unknown")
+    ds.attrib["window_state"] = ENV["ATLANTIC_STATE"]
+    ds.attrib["mask_definition"] = results["mask_definition"]
+    ds.attrib["method"] = "chained compiled single-block VJP (B=$B, $nb blocks), Reactant excluded_passes cse_*; component sweeps reseeded"
+    NCDatasets.defDim(ds, "z", nz)
+    NCDatasets.defDim(ds, "knot", nk)
+    NCDatasets.defDim(ds, "record", nrec)
+    NCDatasets.defVar(ds, "z", zc, ("z",); attrib = Dict("units" => "m", "long_name" => "model level centre height"))
+    NCDatasets.defVar(ds, "knot_time", knot_times, ("knot",); attrib = Dict("units" => "s since $(epoch)", "utc_hour" => string(utc.(knot_times))))
+    NCDatasets.defVar(ds, "record_utc", h, ("record",); attrib = Dict("units" => "hour UTC"))
+    NCDatasets.defVar(ds, "L_mask", Int8.(L_mask), ("record",))
+    NCDatasets.defVar(ds, "D_mask", Int8.(D_mask), ("record",))
+    for (i, f) in enumerate(fields_in), (name, gv) in (("dJ", g), ("dJ_LWP", gL), ("dJ_DWP", gD))
+        NCDatasets.defVar(ds, "$(name)_d$(f)", reshape(blk(gv, i), nz, nk), ("z", "knot");
+            attrib = Dict("units" => "1 per ($(INPUT_UNITS[f]))",
+                          "meaning" => "derivative of $name with respect to the forcing.csv value of $f at (level, knot); linear time interpolation between knots"))
+    end
+end
+println("MA30_CHAIN_DONE")

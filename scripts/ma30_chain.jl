@@ -36,6 +36,12 @@ using Statistics: mean
 using Dates: now, UTC
 
 phases = String.(split(get(ENV, "ATLANTIC_PHASES", "N"), ","))
+# The matched split-explicit configuration is fixed SUBSTEPS (7); without ATLANTIC_SUBSTEPS model.jl falls back to
+# ProportionalSubsteps (acoustic CFL), which is a different native function and is not traceable (20688).
+SUBSTEPS_SETTING = get(ENV, "ATLANTIC_SUBSTEPS", "none")
+ENV["ATLANTIC_DYNAMICS"] == "split_explicit" && SUBSTEPS_SETTING == "none" &&
+    error("split_explicit requires ATLANTIC_SUBSTEPS (matched fixed configuration is 7); refusing proportional substeps")
+results["substeps"] = SUBSTEPS_SETTING
 per_record = round(Int, 60 / (B * dt))
 (per_record * B * dt == 60 && nb % per_record == 0) ||
     error("ATLANTIC_BLOCK × dt must divide 60 s and ATLANTIC_BLOCKS must cover whole minutes")
@@ -285,7 +291,7 @@ function gradient_provenance_errors(gfile, gpath)
     check(gfile.fields == fields_in, "fields $(gfile.fields) != $(fields_in)")
     check(length(gfile.dJ) == number_of_controls, "gradient length mismatch")
     check(get(gtoml, "commit", "") in CORRECTED_RADIATION_COMMITS, "gradient commit $(get(gtoml, "commit", "")) is not a corrected-radiation commit")
-    for (k, v) in (("dynamics", String(ENV["ATLANTIC_DYNAMICS"])), ("nx", nx), ("B", B), ("nb", nb), ("block1_Gn", G1_MODE))
+    for (k, v) in (("dynamics", String(ENV["ATLANTIC_DYNAMICS"])), ("nx", nx), ("B", B), ("nb", nb), ("block1_Gn", G1_MODE), ("substeps", SUBSTEPS_SETTING))
         check(get(gtoml, k, nothing) == v, "$k: gradient $(get(gtoml, k, nothing)) != current $v")
     end
     for k in ("P3_reseed_gradient_rel", "gradient_finite_nonzero")
@@ -676,7 +682,7 @@ save_ma30()
 knot_times = Float64.(ftimes[active])
 open(joinpath(output, "input_gradient.provenance.toml"), "w") do io
     TOML.print(io, Dict("commit" => get(ENV, "ATLANTIC_COMMIT", "unknown"), "dynamics" => String(ENV["ATLANTIC_DYNAMICS"]),
-        "nx" => nx, "B" => B, "nb" => nb, "block1_Gn" => G1_MODE, "window_state" => ENV["ATLANTIC_STATE"],
+        "nx" => nx, "B" => B, "nb" => nb, "block1_Gn" => G1_MODE, "substeps" => SUBSTEPS_SETTING, "window_state" => ENV["ATLANTIC_STATE"],
         "window_state_sha256" => sha256_of(ENV["ATLANTIC_STATE"]), "input" => input,
         "forcing_sha256" => sha256_of(joinpath(input, "forcing.csv")),
         "radiation" => "ecCKD workspace cos(zenith) per step, restored-state IC solve with window-start SST (937858a)",

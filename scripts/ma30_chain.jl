@@ -33,6 +33,7 @@
 include("block_chain_setup.jl")
 using NCDatasets
 using Statistics: mean
+using Dates: now, UTC
 
 phases = String.(split(get(ENV, "ATLANTIC_PHASES", "N"), ","))
 per_record = round(Int, 60 / (B * dt))
@@ -213,6 +214,41 @@ if "FD" in phases
         println("PHASE FD $f:$ε dJ_LWP=$dL dJ_DWP=$dD dJ=$(dL + dD) seconds=$seconds")
     end
 end
+# ---- one bounded backtracking forcing update (native only) ----
+# Reads a validated gradient (ATLANTIC_GRADIENT, input_gradient.jls of the same commit, dynamics and window
+# state). Controls are dimensionless multiples of INPUT_SCALE per (z, knot). Steepest descent d = -g,
+# scaled so that max|Δx| = ATLANTIC_UPD_STEP (default 1: 1 K/day, 1 g/kg/day, 1 mm/s, 0.1 m/s), clipped
+# to |x| <= ATLANTIC_UPD_BOUND (default 2). Backtracking α = 1, 1/2, 1/4, 1/8 with the Armijo condition
+# J(x) <= J0 + 1e-4 ∇J·Δx on the clipped step. Every candidate (accepted or rejected) is saved.
+if "UPD" in phases
+    gfile = deserialize(ENV["ATLANTIC_GRADIENT"])
+    gfile.fields == fields_in || error("gradient fields $(gfile.fields) differ from $(fields_in)")
+    length(gfile.dJ) == number_of_controls || error("gradient length mismatch")
+    step = parse(Float64, get(ENV, "ATLANTIC_UPD_STEP", "1"))
+    bound = parse(Float64, get(ENV, "ATLANTIC_UPD_BOUND", "2"))
+    g = gfile.dJ
+    d = -g ./ maximum(abs, g)
+    J0 = results["J"]
+    cands = Any[]
+    accepted = nothing
+    for α in (1.0, 0.5, 0.25, 0.125)
+        x = clamp.(α * step .* d, -bound, bound)
+        r = objective(native_records(x))
+        J = r.J_LWP + r.J_DWP
+        armijo = J <= J0 + 1e-4 * sum(g .* x)
+        push!(cands, Dict("alpha" => α, "J_LWP" => r.J_LWP, "J_DWP" => r.J_DWP, "J" => J,
+            "predicted_dJ" => sum(g .* x), "max_abs_dx" => maximum(abs, x), "armijo" => armijo))
+        serialize(joinpath(output, "update_candidate_alpha$(α).jls"),
+            (; x, α, step, bound, r, fields = fields_in, z = zc, scale = INPUT_SCALE, units = INPUT_UNITS))
+        println("PHASE UPD alpha=$α J_LWP=$(r.J_LWP) J_DWP=$(r.J_DWP) J=$J J0=$J0 predicted_dJ=$(sum(g .* x)) armijo=$armijo")
+        results["UPD"] = Dict("gradient" => ENV["ATLANTIC_GRADIENT"], "step" => step, "bound" => bound,
+            "J0" => J0, "candidates" => cands)
+        save_ma30()
+        armijo && (accepted = α; break)
+    end
+    results["UPD"]["accepted_alpha"] = something(accepted, "none")
+    save_ma30()
+end
 ("P2" in phases || "P3" in phases) || (println("MA30_CHAIN_DONE (native)"); exit())
 
 # ---- compiled side ----
@@ -369,6 +405,19 @@ function reverse_sweeps(vjp, minute_list, components; λ_start = nothing, checks
                 grad[c] .+= g
                 λ[c] = adjoint_of_carried()
             end
+        end
+        # Flushed per-minute progress; partial gradients and host adjoints every 10 minutes (not used by the
+        # stub dry run, whose results are discarded).
+        if vjp !== stub_vjp
+            results["P3_progress"] = Dict("minute" => k, "components" => String.(collect(components)),
+                "executions" => length(exec), "elapsed_exec_s" => sum(exec),
+                "gradient_norm" => Dict(String(c) => sqrt(sum(abs2, grad[c])) for c in components),
+                "finite" => all(c -> all(isfinite, grad[c]), components), "utc" => string(now(UTC)))
+            save_ma30()
+            println("PHASE P3 progress minute=$k executions=$(length(exec)) exec_s=$(round(sum(exec); digits = 1))")
+            flush(stdout)
+            k % 10 == 1 && serialize(joinpath(output, "P3_partial.jls"),
+                (; minute = k, components, grad, λ = Dict(c => host(λ[c]) for c in components)))
         end
     end
     return grad, λ, exec

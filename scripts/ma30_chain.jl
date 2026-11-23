@@ -164,6 +164,8 @@ results["record_utc"] = h
 results["window_utc"] = [h[1], h[end]]
 results["seed_record1_LWP_DWP"] = [seed_L[1], seed_D[1]]
 results["mask_definition"] = "h >= 12.5 UTC, MA30 (0.5 h) support >= 95% without bridged gaps > 2 min, finite paper targets, finite baseline MA30 DWP; frozen per-column cloud base (qc > 1e-5 kg/kg) on transect j = nx÷2"
+results["window_state"] = ENV["ATLANTIC_STATE"]
+results["input"] = input
 results["scope"] = "frozen-mask conditional derivative of the 13:30-15:00 UTC MA30 LWP+DWP objective; fixed native-spinup window IC (spinup dependence excluded); window-start Gn frozen for split ($(G1_MODE)); SST prescribed"
 save_ma30()
 serialize(
@@ -215,40 +217,97 @@ if "FD" in phases
     end
 end
 # ---- one bounded backtracking forcing update (native only) ----
-# Reads a validated gradient (ATLANTIC_GRADIENT, input_gradient.jls of the same commit, dynamics and window
-# state). Controls are dimensionless multiples of INPUT_SCALE per (z, knot). Steepest descent d = -g,
-# scaled so that max|Δx| = ATLANTIC_UPD_STEP (default 1: 1 K/day, 1 g/kg/day, 1 mm/s, 0.1 m/s), clipped
-# to |x| <= ATLANTIC_UPD_BOUND (default 2). Backtracking α = 1, 1/2, 1/4, 1/8 with the Armijo condition
-# J(x) <= J0 + 1e-4 ∇J·Δx on the clipped step. Every candidate (accepted or rejected) is saved.
-if "UPD" in phases
-    gfile = deserialize(ENV["ATLANTIC_GRADIENT"])
-    gfile.fields == fields_in || error("gradient fields $(gfile.fields) differ from $(fields_in)")
-    length(gfile.dJ) == number_of_controls || error("gradient length mismatch")
+# Requires (1) ATLANTIC_GRADIENT: input_gradient.jls written by a P3 run, whose directory also holds that run's
+# ma30_chain.toml and ma30_baseline.jls; (2) ATLANTIC_GRADIENT_VALIDATION: a TOML written after review with
+# approved = true, gradient_sha256 and evidence (the FD/Taylor result that validated this exact file).
+# Provenance must match this run exactly: corrected-radiation commit, dynamics, nx, B, nb, G1 mode, window
+# state and forcing sha256, masks, frozen cloud base, DWP weights and baseline J components (rel 1e-12).
+# Controls are dimensionless multiples of INPUT_SCALE per (z, knot). Steepest descent d = -g/max|g|,
+# max|Δx| = ATLANTIC_UPD_STEP (default 1: 1 K/day, 1 g/kg/day, 1 mm/s, 0.1 m/s), clipped to
+# |x| <= ATLANTIC_UPD_BOUND (default 2); α = 1, 1/2, 1/4, 1/8 with Armijo J(x) <= J0 + 1e-4 ∇J·Δx.
+# Every candidate, accepted or rejected, is saved. Written as a function: no soft-scope assignments.
+const CORRECTED_RADIATION_COMMITS = ("937858a", "fe89890", get(ENV, "ATLANTIC_COMMIT", "unknown"))
+sha256_of(path) = first(split(read(`sha256sum $path`, String)))
+function gradient_provenance_errors(gfile, gpath)
+    gdir = dirname(gpath)
+    gtoml = TOML.parsefile(joinpath(gdir, "ma30_chain.toml"))
+    gbase = deserialize(joinpath(gdir, "ma30_baseline.jls"))
+    err = String[]
+    check(ok, msg) = ok || push!(err, msg)
+    check(gfile.fields == fields_in, "fields $(gfile.fields) != $(fields_in)")
+    check(length(gfile.dJ) == number_of_controls, "gradient length mismatch")
+    check(get(gtoml, "commit", "") in CORRECTED_RADIATION_COMMITS, "gradient commit $(get(gtoml, "commit", "")) is not a corrected-radiation commit")
+    for (k, v) in (("dynamics", String(ENV["ATLANTIC_DYNAMICS"])), ("nx", nx), ("B", B), ("nb", nb), ("block1_Gn", G1_MODE))
+        check(get(gtoml, k, nothing) == v, "$k: gradient $(get(gtoml, k, nothing)) != current $v")
+    end
+    for k in ("P3_reseed_gradient_rel", "gradient_finite_nonzero")
+        check(haskey(gtoml, k), "gradient run lacks $k")
+    end
+    check(get(gtoml, "gradient_finite_nonzero", false) == true, "gradient not finite/nonzero")
+    for c in (gfile.dJ_LWP, gfile.dJ_DWP)
+        check(all(isfinite, c) && any(!iszero, c), "a component gradient is not finite/nonzero")
+    end
+    check(gbase.L_mask == L_mask && gbase.D_mask == D_mask, "masks differ")
+    check(gbase.frozen == frozen && gbase.dwp_weights == dwp_weights, "frozen cloud base / DWP weights differ")
+    for c in (:J_LWP, :J_DWP)
+        a, b = getproperty(gbase.J_baseline, c), getproperty(J_baseline, c)
+        check(abs(a - b) <= 1e-12 * abs(b), "baseline $c differs: $a vs $b")
+    end
+    prov = joinpath(gdir, "input_gradient.provenance.toml")
+    if isfile(prov)
+        p = TOML.parsefile(prov)
+        check(p["window_state_sha256"] == sha256_of(ENV["ATLANTIC_STATE"]), "window state sha256 differs")
+        check(p["forcing_sha256"] == sha256_of(joinpath(input, "forcing.csv")), "forcing sha256 differs")
+    else
+        # Runs before the sidecar existed (fe89890): the runner logged `sha256sum ... $ATLANTIC_STATE`. The forcing
+        # is pinned only through the baseline J components and masks matching to 1e-12 (checked above).
+        log = get(ENV, "ATLANTIC_GRADIENT_LOG", "")
+        if isempty(log) || !isfile(log)
+            push!(err, "no provenance sidecar and no ATLANTIC_GRADIENT_LOG")
+        else
+            line = "$(sha256_of(ENV["ATLANTIC_STATE"]))  $(ENV["ATLANTIC_STATE"])"
+            check(any(==(line), eachline(log)), "window state sha256 not found in the gradient run log")
+        end
+    end
+    return err
+end
+function bounded_update()
+    gpath = ENV["ATLANTIC_GRADIENT"]
+    val = TOML.parsefile(ENV["ATLANTIC_GRADIENT_VALIDATION"])
+    get(val, "approved", false) === true || error("gradient validation not approved")
+    haskey(val, "evidence") || error("gradient validation lacks evidence")
+    val["gradient_sha256"] == sha256_of(gpath) || error("validation gradient_sha256 does not match $gpath")
+    gfile = deserialize(gpath)
+    err = gradient_provenance_errors(gfile, gpath)
+    isempty(err) || error("gradient provenance mismatch:\n  " * join(err, "\n  "))
     step = parse(Float64, get(ENV, "ATLANTIC_UPD_STEP", "1"))
     bound = parse(Float64, get(ENV, "ATLANTIC_UPD_BOUND", "2"))
     g = gfile.dJ
     d = -g ./ maximum(abs, g)
     J0 = results["J"]
     cands = Any[]
-    accepted = nothing
+    upd = Dict{String,Any}("gradient" => gpath, "gradient_sha256" => val["gradient_sha256"],
+        "validation" => ENV["ATLANTIC_GRADIENT_VALIDATION"], "evidence" => val["evidence"],
+        "step" => step, "bound" => bound, "J0" => J0, "candidates" => cands, "accepted_alpha" => "none")
+    results["UPD"] = upd
     for α in (1.0, 0.5, 0.25, 0.125)
         x = clamp.(α * step .* d, -bound, bound)
         r = objective(native_records(x))
         J = r.J_LWP + r.J_DWP
-        armijo = J <= J0 + 1e-4 * sum(g .* x)
+        predicted = sum(g .* x)
+        armijo = J <= J0 + 1e-4 * predicted
         push!(cands, Dict("alpha" => α, "J_LWP" => r.J_LWP, "J_DWP" => r.J_DWP, "J" => J,
-            "predicted_dJ" => sum(g .* x), "max_abs_dx" => maximum(abs, x), "armijo" => armijo))
+            "predicted_dJ" => predicted, "max_abs_dx" => maximum(abs, x), "armijo" => armijo))
         serialize(joinpath(output, "update_candidate_alpha$(α).jls"),
             (; x, α, step, bound, r, fields = fields_in, z = zc, scale = INPUT_SCALE, units = INPUT_UNITS))
-        println("PHASE UPD alpha=$α J_LWP=$(r.J_LWP) J_DWP=$(r.J_DWP) J=$J J0=$J0 predicted_dJ=$(sum(g .* x)) armijo=$armijo")
-        results["UPD"] = Dict("gradient" => ENV["ATLANTIC_GRADIENT"], "step" => step, "bound" => bound,
-            "J0" => J0, "candidates" => cands)
+        println("PHASE UPD alpha=$α J_LWP=$(r.J_LWP) J_DWP=$(r.J_DWP) J=$J J0=$J0 predicted_dJ=$predicted armijo=$armijo")
+        armijo && (upd["accepted_alpha"] = α)
         save_ma30()
-        armijo && (accepted = α; break)
+        armijo && break
     end
-    results["UPD"]["accepted_alpha"] = something(accepted, "none")
-    save_ma30()
+    return upd
 end
+"UPD" in phases && bounded_update()
 ("P2" in phases || "P3" in phases) || (println("MA30_CHAIN_DONE (native)"); exit())
 
 # ---- compiled side ----
@@ -477,6 +536,17 @@ save_ma30()
 
 # ---- persisted gradients ----
 knot_times = Float64.(ftimes[active])
+open(joinpath(output, "input_gradient.provenance.toml"), "w") do io
+    TOML.print(io, Dict("commit" => get(ENV, "ATLANTIC_COMMIT", "unknown"), "dynamics" => String(ENV["ATLANTIC_DYNAMICS"]),
+        "nx" => nx, "B" => B, "nb" => nb, "block1_Gn" => G1_MODE, "window_state" => ENV["ATLANTIC_STATE"],
+        "window_state_sha256" => sha256_of(ENV["ATLANTIC_STATE"]), "input" => input,
+        "forcing_sha256" => sha256_of(joinpath(input, "forcing.csv")),
+        "radiation" => "ecCKD workspace cos(zenith) per step, restored-state IC solve with window-start SST (937858a)",
+        "J_LWP" => J_baseline.J_LWP, "J_DWP" => J_baseline.J_DWP, "scales" => INPUT_SCALE, "units" => INPUT_UNITS,
+        "scope" => results["scope"], "mask_definition" => results["mask_definition"],
+        "component_finite_nonzero" => Dict("LWP" => all(isfinite, gL) && any(!iszero, gL), "DWP" => all(isfinite, gD) && any(!iszero, gD)),
+        "validated" => false))
+end
 serialize(joinpath(output, "input_gradient.jls"), (; dJ = g, dJ_LWP = gL, dJ_DWP = gD, fields = fields_in, z = zc, knot_times, units = INPUT_UNITS, scope = results["scope"]))
 NCDatasets.NCDataset(joinpath(output, "input_gradient.nc"), "c") do ds
     ds.attrib["scope"] = results["scope"]

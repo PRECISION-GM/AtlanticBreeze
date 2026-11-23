@@ -49,6 +49,12 @@ results["objective"] = "ma30"
 results["minutes"] = minutes
 results["per_record"] = per_record
 results["phases"] = phases
+sha256_of(path) = first(split(read(`sha256sum $path`, String)))
+results["forcing_sha256"] = sha256_of(joinpath(input, "forcing.csv"))
+results["window_state_sha256"] = sha256_of(ENV["ATLANTIC_STATE"])
+results["window_state_forcing_sha"] = string(saved.forcing_sha)
+saved.forcing_sha == results["forcing_sha256"] ||
+    error("window state was spun up with forcing $(saved.forcing_sha), current forcing.csv is $(results["forcing_sha256"])")
 save_ma30() = open(io -> TOML.print(io, results), joinpath(output, "ma30_chain.toml"), "w")
 
 # ---- fixed observation operators (copied from window_gradient.jl) ----
@@ -119,8 +125,10 @@ end
 # ---- baseline: frozen cloud base, masks, DWP weights, objective ----
 # Record checkpoints (host memory ≈ nrec carried states) are kept for P3 and for the minute-restart check.
 restart_check = get(ENV, "ATLANTIC_RESTART_CHECK", "false") == "true"
+# Diagnostic: run the reloaded single-block parity checks in a P2-only job (no reverse pass).
+p2_reloaded_only = get(ENV, "ATLANTIC_P2_RELOADED", "false") == "true"
 baseline_s = @elapsed baseline =
-    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || restart_check)
+    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || restart_check || p2_reloaded_only)
 frozen = reduce(hcat, baseline.base)                       # nx × nrec
 ncols = [count(>(0), frozen[:, n]) for n = 1:nrec]
 dwp_weights = zeros(nx, nz, nrec)   # per record: 1000 dz_k for k below the frozen base, / number of cloudy columns
@@ -227,7 +235,6 @@ end
 # |x| <= ATLANTIC_UPD_BOUND (default 2); α = 1, 1/2, 1/4, 1/8 with Armijo J(x) <= J0 + 1e-4 ∇J·Δx.
 # Every candidate, accepted or rejected, is saved. Written as a function: no soft-scope assignments.
 const CORRECTED_RADIATION_COMMITS = ("937858a", "fe89890", get(ENV, "ATLANTIC_COMMIT", "unknown"))
-sha256_of(path) = first(split(read(`sha256sum $path`, String)))
 function gradient_provenance_errors(gfile, gpath)
     gdir = dirname(gpath)
     gtoml = TOML.parsefile(joinpath(gdir, "ma30_chain.toml"))
@@ -259,15 +266,9 @@ function gradient_provenance_errors(gfile, gpath)
         check(p["window_state_sha256"] == sha256_of(ENV["ATLANTIC_STATE"]), "window state sha256 differs")
         check(p["forcing_sha256"] == sha256_of(joinpath(input, "forcing.csv")), "forcing sha256 differs")
     else
-        # Runs before the sidecar existed (fe89890): the runner logged `sha256sum ... $ATLANTIC_STATE`. The forcing
-        # is pinned only through the baseline J components and masks matching to 1e-12 (checked above).
-        log = get(ENV, "ATLANTIC_GRADIENT_LOG", "")
-        if isempty(log) || !isfile(log)
-            push!(err, "no provenance sidecar and no ATLANTIC_GRADIENT_LOG")
-        else
-            line = "$(sha256_of(ENV["ATLANTIC_STATE"]))  $(ENV["ATLANTIC_STATE"])"
-            check(any(==(line), eachline(log)), "window state sha256 not found in the gradient run log")
-        end
+        # No fallback: without the sidecar the forcing used by the gradient run cannot be bound to an immutable
+        # hash (fe89890 runs did not log it; baseline J/mask equality does not establish input identity).
+        push!(err, "no input_gradient.provenance.toml: forcing/window-state provenance unverifiable, refusing")
     end
     return err
 end
@@ -341,6 +342,31 @@ results["primal_compile_s"] = pc
 save_ma30()
 note("compiled block primal"; pc)
 
+# Per-field parity detail: relative (to the reference max), absolute, reference max and location of the
+# largest difference, for every carried field and Gⁿ, plus the solar workspace.
+function field_report(cand, ref, mr, mn)
+    rep = Dict{String,Any}()
+    for (kind, A, Bt) in (("state", cand.state, ref.state), ("G", cand.G, ref.G))
+        for n in keys(Bt)
+            d = abs.(A[n] .- Bt[n])
+            amax, loc = findmax(d)
+            refmax = maximum(abs, Bt[n])
+            rep["$(kind):$(n)"] = Dict("rel" => amax / max(refmax, eps()), "abs" => amax, "ref_max" => refmax,
+                "argmax" => collect(Tuple(loc)), "ref_at_argmax" => Bt[n][loc], "cand_at_argmax" => A[n][loc])
+        end
+    end
+    cr, cn = Array(cos_zenith_array(mr)), Array(cos_zenith_array(mn))
+    rep["cos_zenith_workspace"] = Dict("abs" => maximum(abs.(cr .- cn)), "compiled" => cr[1], "native" => cn[1])
+    return rep
+end
+function print_field_report(label, rep)
+    top = sort([k for k in keys(rep) if haskey(rep[k], "rel")]; by = k -> -rep[k]["rel"])[1:min(5, end)]
+    for k in top
+        r = rep[k]
+        println("PHASE P2F $label $k rel=$(r["rel"]) abs=$(r["abs"]) ref_max=$(r["ref_max"]) argmax=$(r["argmax"]) ref=$(r["ref_at_argmax"]) cand=$(r["cand_at_argmax"])")
+    end
+    println("PHASE P2F $label cos_zenith_workspace ", rep["cos_zenith_workspace"])
+end
 # Continuous lockstep from the window IC: native and compiled chains advance block by block, each carrying its
 # own state (and Gⁿ), compared at every block end.
 function lockstep!(steps)
@@ -353,7 +379,13 @@ function lockstep!(steps)
         b > 1 && is_split(reactant_model) &&
             foreach(n -> put_r!(reactant_tendencies[n], Array(parent(Gn(reactant_model)[n]))), keys(reactant_tendencies))
         tb = @elapsed (L, R) = cprimal(reactant_model, reactant_tendencies, reactant_controls, reactant_block_inputs(b), dt)
-        c = compare_checkpoints(snapshot(reactant_model), snapshot(m))
+        sr, sn = snapshot(reactant_model), snapshot(m)
+        c = compare_checkpoints(sr, sn)
+        if b <= 3
+            rep = field_report(sr, sn, reactant_model, m)
+            results["P2_continuous_fields_block$(b)"] = rep
+            print_field_report("continuous block $b", rep)
+        end
         rel_L = abs(Float64(L) - Float64(Ln)) / max(abs(Float64(Ln)), eps())
         rel_R = record_relative(Array(R), Array(Rn))
         results["P2_continuous_block$(b)"] = Dict(
@@ -378,7 +410,11 @@ function reloaded!(minute_list)
         Ln, Rn = block_primal(m, checkpoint_tendencies(s, m), xd, native_block_inputs(b), dt)
         load_compiled!(s)
         (L, R) = cprimal(reactant_model, reactant_tendencies, reactant_controls, reactant_block_inputs(b), dt)
-        c = compare_checkpoints(snapshot(reactant_model), snapshot(m))
+        sr, sn = snapshot(reactant_model), snapshot(m)
+        c = compare_checkpoints(sr, sn)
+        rep = field_report(sr, sn, reactant_model, m)
+        results["P2_fields_block$(b)"] = rep
+        print_field_report("reloaded block $b", rep)
         rel_L = abs(Float64(L) - Float64(Ln)) / max(abs(Float64(Ln)), eps())
         rel_R = record_relative(Array(R), Array(Rn))
         results["P2_block$(b)"] = Dict(
@@ -391,7 +427,7 @@ function reloaded!(minute_list)
     save_ma30()
 end
 lockstep!(min(nb, parse(Int, get(ENV, "ATLANTIC_P2_STEPS", "120"))))
-"P3" in phases && reloaded!(parse.(Int, split(get(ENV, "ATLANTIC_P2_MINUTES", join(unique([1, 2, minutes ÷ 3, (minutes + 1) ÷ 2, minutes - 1, minutes]), ",")), ",")))
+("P3" in phases || p2_reloaded_only) && reloaded!(parse.(Int, split(get(ENV, "ATLANTIC_P2_MINUTES", join(unique([1, 2, minutes ÷ 3, (minutes + 1) ÷ 2, minutes - 1, minutes]), ",")), ",")))
 
 # Gate. The reverse pass starts every block VJP from a native entry state, so the reloaded single-block
 # comparisons carry the parity tolerance (1e-8). The continuous lockstep measures how compiled/native

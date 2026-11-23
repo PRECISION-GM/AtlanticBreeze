@@ -65,7 +65,12 @@ cosz_block(b) = [
 ]
 
 surface_temperature(m) = m.radiation.surface_radiation.surface_temperature
-cos_zenith_array(m) = m.radiation.solar_position.cos_zenith
+# The ecCKD solve reads the per-column workspace array (length nx², filled once at construction by
+# initialize_cos_zenith!; update_cos_zenith! is a no-op for FixedCosineZenith). Writing
+# radiation.solar_position.cos_zenith, as this harness and window_gradient.jl did up to 006657f, never
+# reached the solver: the sun stayed at the construction value for the whole window (audit 20516, Breeze
+# 865bc3a BreezeNumericalRadiationExt/radiative_transfer_kernels.jl).
+cos_zenith_array(m) = m.radiation.atmospheric_state.cos_zenith
 is_split(m) = hasproperty(m.timestepper, :substepper)
 radiation_names(m) = Tuple(
     n for n in propertynames(m.radiation) if
@@ -259,8 +264,13 @@ put_r!(d, h) =
 # J than window_gradient.jl from the same window state (20282/20297 vs 20295/20296).
 IC_SUN = get(ENV, "ATLANTIC_IC_SUN", "window")
 IC_SUN in ("window", "legacy") || error("ATLANTIC_IC_SUN must be window or legacy")
+# Restored-state radiation: window-start sun and SST are set before the restore, so the iteration-0
+# solve in update_state! (Breeze radiation_update_due: iteration 0, stage 1) uses the restored cloudy
+# prognostics, the absolute time t0, cos(zenith) at t0 and the window-start SST. The next solves are the
+# scheduled ones in the steps that begin at iterations 30, 60, … (verified 20516: flux changes at steps 31, 61).
 function native_ic!(m)
     IC_SUN == "window" && (cos_zenith_array(m) .= cosz_block(1)[1])
+    parent(surface_temperature(m)) .= sst_block(1)[1]
     for (name, f) in pairs(prognostic_fields(m))
         interior(f) .= on_architecture(GPU(), saved.fields[String(name)])
     end

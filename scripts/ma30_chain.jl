@@ -128,7 +128,7 @@ restart_check = get(ENV, "ATLANTIC_RESTART_CHECK", "false") == "true"
 # Diagnostic: run the reloaded single-block parity checks in a P2-only job (no reverse pass).
 p2_reloaded_only = get(ENV, "ATLANTIC_P2_RELOADED", "false") == "true"
 baseline_s = @elapsed baseline =
-    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || restart_check || p2_reloaded_only)
+    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || "SFX" in phases || restart_check || p2_reloaded_only)
 frozen = reduce(hcat, baseline.base)                       # nx × nrec
 ncols = [count(>(0), frozen[:, n]) for n = 1:nrec]
 dwp_weights = zeros(nx, nz, nrec)   # per record: 1000 dz_k for k below the frozen base, / number of cloudy columns
@@ -159,6 +159,27 @@ function block_seed(b, component)
     gL = component in (:LWP, :J) ? seed_L[n] : 0.0
     gD = component in (:DWP, :J) ? seed_D[n] .* dwp_weights[:, :, n] : zeros(nx, nz)
     return (gL, gD)
+end
+# Numerical check of the record seeds: central differences of the MA30 objective in single LWP records and
+# single transect rain values (frozen masks/base/weights), against seed_L and seed_D .* dwp_weights.
+let worst = Dict("LWP" => 0.0, "DWP" => 0.0)
+    recs = findall(L_mask)[unique(round.(Int, range(1, count(L_mask); length = 5)))]
+    for n in recs
+        h = 1e-6 * max(abs(baseline.lwp[n]), 1.0)
+        lp = copy(baseline.lwp); lp[n] += h; lm = copy(baseline.lwp); lm[n] -= h
+        fd = (objective((; baseline..., lwp = lp)).J_LWP - objective((; baseline..., lwp = lm)).J_LWP) / 2h
+        worst["LWP"] = max(worst["LWP"], abs(fd - seed_L[n]) / max(abs(seed_L[n]), eps()))
+    end
+    for n in findall(D_mask)[unique(round.(Int, range(1, count(D_mask); length = 5)))]
+        w = seed_D[n] .* dwp_weights[:, :, n]
+        i, k = Tuple(argmax(abs.(w)))
+        h = 1e-6 * max(abs(baseline.rain[n][i, k]), 1e-6)
+        rp = deepcopy(baseline.rain); rp[n][i, k] += h; rm = deepcopy(baseline.rain); rm[n][i, k] -= h
+        fd = (objective((; baseline..., rain = rp)).J_DWP - objective((; baseline..., rain = rm)).J_DWP) / 2h
+        worst["DWP"] = max(worst["DWP"], abs(fd - w[i, k]) / max(abs(w[i, k]), eps()))
+    end
+    results["seed_check_worst_rel"] = worst
+    println("PHASE N seed check (central FD of J in single records vs seeds): ", worst)
 end
 # The seed of record 1 (window start) does not reach the controls; it is reported, not propagated.
 results["baseline_native_s"] = baseline_s
@@ -206,6 +227,26 @@ if restart_check
     save_ma30()
 end
 
+# Native records with the controls active only from record k0 on: restart from the saved checkpoint at
+# record k0 (bitwise equal to the continuous chain, N_minute_restart) and splice into the baseline records.
+function native_suffix_records(x, k0)
+    m = native_model
+    s = baseline.checkpoints[k0]
+    load!(m, s, put_native!)
+    G = checkpoint_tendencies(s, m)
+    xd = on_n(x)
+    lwp = baseline.lwp[1:k0]
+    rain = baseline.rain[1:k0]
+    for b = ((k0 - 1) * per_record + 1):nb
+        L, R = block_primal(m, G, xd, native_block_inputs(b), dt)
+        G = copy_tendencies(m)
+        if b % per_record == 0
+            push!(lwp, Float64(L))
+            push!(rain, Array(R))
+        end
+    end
+    return (; lwp, rain)
+end
 # ---- native directional finite differences ----
 fd = Dict{String,Any}()
 if "FD" in phases
@@ -230,9 +271,9 @@ end
 # approved = true, gradient_sha256 and evidence (the FD/Taylor result that validated this exact file).
 # Provenance must match this run exactly: corrected-radiation commit, dynamics, nx, B, nb, G1 mode, window
 # state and forcing sha256, masks, frozen cloud base, DWP weights and baseline J components (rel 1e-12).
-# Controls are dimensionless multiples of INPUT_SCALE per (z, knot). Steepest descent d = -g/max|g|,
-# max|Δx| = ATLANTIC_UPD_STEP (default 1: 1 K/day, 1 g/kg/day, 1 mm/s, 0.1 m/s), clipped to
-# |x| <= ATLANTIC_UPD_BOUND (default 2); α = 1, 1/2, 1/4, 1/8 with Armijo J(x) <= J0 + 1e-4 ∇J·Δx.
+# Controls x are physical perturbations per (z, knot) (K s-1, kg kg-1 s-1, m s-1); the step is taken in
+# scale units δ = x ./ INPUT_SCALE: steepest descent in δ, max|δ| = ATLANTIC_UPD_STEP (default 1: 1 K/day,
+# 1 g/kg/day, 1 mm/s, 0.1 m/s), clipped to |δ| <= ATLANTIC_UPD_BOUND (default 2); α = 1, 1/2, 1/4, 1/8 with Armijo J(x) <= J0 + 1e-4 ∇J·Δx.
 # Every candidate, accepted or rejected, is saved. Written as a function: no soft-scope assignments.
 const CORRECTED_RADIATION_COMMITS = ("937858a", "fe89890", get(ENV, "ATLANTIC_COMMIT", "unknown"))
 function gradient_provenance_errors(gfile, gpath)
@@ -283,8 +324,12 @@ function bounded_update()
     isempty(err) || error("gradient provenance mismatch:\n  " * join(err, "\n  "))
     step = parse(Float64, get(ENV, "ATLANTIC_UPD_STEP", "1"))
     bound = parse(Float64, get(ENV, "ATLANTIC_UPD_BOUND", "2"))
+    # x is in physical units (direction(f) carries INPUT_SCALE); step in scale units: Δx = s .* δ with δ
+    # dimensionless, steepest descent in δ is -s .* g.
+    s_vec = vcat([fill(INPUT_SCALE[f], nz * nk) for f in fields_in]...)
     g = gfile.dJ
-    d = -g ./ maximum(abs, g)
+    gs = g .* s_vec
+    d = -gs ./ maximum(abs, gs)
     J0 = results["J"]
     cands = Any[]
     upd = Dict{String,Any}("gradient" => gpath, "gradient_sha256" => val["gradient_sha256"],
@@ -292,13 +337,13 @@ function bounded_update()
         "step" => step, "bound" => bound, "J0" => J0, "candidates" => cands, "accepted_alpha" => "none")
     results["UPD"] = upd
     for α in (1.0, 0.5, 0.25, 0.125)
-        x = clamp.(α * step .* d, -bound, bound)
+        x = s_vec .* clamp.(α * step .* d, -bound, bound)
         r = objective(native_records(x))
         J = r.J_LWP + r.J_DWP
         predicted = sum(g .* x)
         armijo = J <= J0 + 1e-4 * predicted
         push!(cands, Dict("alpha" => α, "J_LWP" => r.J_LWP, "J_DWP" => r.J_DWP, "J" => J,
-            "predicted_dJ" => predicted, "max_abs_dx" => maximum(abs, x), "armijo" => armijo))
+            "predicted_dJ" => predicted, "max_abs_dx_scale_units" => maximum(abs, x ./ s_vec), "armijo" => armijo))
         serialize(joinpath(output, "update_candidate_alpha$(α).jls"),
             (; x, α, step, bound, r, fields = fields_in, z = zc, scale = INPUT_SCALE, units = INPUT_UNITS))
         println("PHASE UPD alpha=$α J_LWP=$(r.J_LWP) J_DWP=$(r.J_DWP) J=$J J0=$J0 predicted_dJ=$predicted armijo=$armijo")
@@ -427,7 +472,7 @@ function reloaded!(minute_list)
     save_ma30()
 end
 lockstep!(min(nb, parse(Int, get(ENV, "ATLANTIC_P2_STEPS", "120"))))
-("P3" in phases || p2_reloaded_only) && reloaded!(parse.(Int, split(get(ENV, "ATLANTIC_P2_MINUTES", join(unique([1, 2, minutes ÷ 3, (minutes + 1) ÷ 2, minutes - 1, minutes]), ",")), ",")))
+("P3" in phases || "SFX" in phases || p2_reloaded_only) && reloaded!(parse.(Int, split(get(ENV, "ATLANTIC_P2_MINUTES", join(unique([1, 2, minutes ÷ 3, (minutes + 1) ÷ 2, minutes - 1, minutes]), ",")), ",")))
 
 # Gate. The reverse pass starts every block VJP from a native entry state, so the reloaded single-block
 # comparisons carry the parity tolerance (1e-8). The continuous lockstep measures how compiled/native
@@ -450,7 +495,7 @@ results["continuous_tolerance"] = continuous_tolerance
 results["parity_gate_passed"] = parity_passed
 save_ma30()
 println("PHASE GATE parity_passed=$parity_passed reloaded_tolerance=$parity_tolerance continuous_tolerance=$continuous_tolerance")
-("P3" in phases && parity_passed) || (println("MA30_CHAIN_DONE (no reverse)"); exit())
+(("P3" in phases || "SFX" in phases) && parity_passed) || (println("MA30_CHAIN_DONE (no reverse)"); exit())
 
 # ---- reverse sweeps ----
 model_adjoint = Enzyme.make_zero(reactant_model)
@@ -472,7 +517,7 @@ sum_tree(a, b) = (; state = map(+, a.state, b.state), G = map(+, a.G, b.G))
 # Reverse through `minute_list` (descending), one VJP per block and component, from the native entry states
 # recomputed per minute. `vjp` is the compiled VJP or, for the dry run, a stub with the same signature.
 # Returns the accumulated control gradients and the adjoint carried into the earliest block.
-function reverse_sweeps(vjp, minute_list, components; λ_start = nothing, checks = false)
+function reverse_sweeps(vjp, minute_list, components; λ_start = nothing, checks = false, keep = Int[], norms = Dict())
     grad = Dict(c => zeros(number_of_controls) for c in components)
     λ = Dict(c => (λ_start === nothing ? λ0 : λ_start[c]) for c in components)
     exec = Float64[]
@@ -499,6 +544,17 @@ function reverse_sweeps(vjp, minute_list, components; λ_start = nothing, checks
                 end
                 grad[c] .+= g
                 λ[c] = adjoint_of_carried()
+            end
+        end
+        if vjp !== stub_vjp && k in keep
+            norms["kept_$(k)"] = Dict(c => copy(grad[c]) for c in components)
+        end
+        if vjp !== stub_vjp && get(ENV, "ATLANTIC_P3_NORMS", "false") == "true"
+            for c in components
+                h = host(λ[c])
+                norms["minute_$(k)_$(c)"] = Dict("gradient_norm" => sqrt(sum(abs2, grad[c])),
+                    "lambda_state" => Dict(String(n) => sqrt(sum(abs2, a)) for (n, a) in pairs(h.state)),
+                    "lambda_G" => Dict(String(n) => sqrt(sum(abs2, a)) for (n, a) in pairs(h.G)))
             end
         end
         # Flushed per-minute progress; partial gradients and host adjoints every 10 minutes (not used by the
@@ -535,6 +591,52 @@ vc = @elapsed cvjp = with_large_stack(
 results["vjp_compile_s"] = vc
 save_ma30()
 note("compiled block VJP"; vc)
+
+# ---- suffix diagnosis of the reverse chain ----
+# For K in ATLANTIC_SFX_MINUTES (default 1,5,30): the derivative of the full-window MA30 objective (its
+# original masks, frozen base and seeds) with respect to controls active only in the last K minutes, the
+# state at record k0 = minutes - K + 1 fixed. AD: one reverse sweep from λ0 over minutes minutes..k0, the
+# accumulated gradient kept at each k0. FD: native restart from the saved checkpoint k0 with ±εv active
+# from there on. A suffix conditional derivative, not MA30 on a shorter window. Every K is kept.
+if "SFX" in phases
+    Ks = parse.(Int, split(get(ENV, "ATLANTIC_SFX_MINUTES", "1,5,30"), ","))
+    k0s = [minutes - K + 1 for K in Ks]
+    norms = Dict{String,Any}()
+    t_sfx = @elapsed g_sfx, _, exec_sfx = reverse_sweeps(cvjp, minutes:-1:minimum(k0s), (:LWP, :DWP); keep = k0s, norms)
+    results["SFX_reverse_s"] = t_sfx
+    sfx = Dict{String,Any}()
+    eps_list = parse.(Float64, split(get(ENV, "ATLANTIC_FD_EPS", "1,0.3,0.1,0.03"), ","))
+    for (K, k0) in zip(Ks, k0s)
+        kept = norms["kept_$(k0)"]
+        gL, gD = kept[:LWP], kept[:DWP]
+        entry = Dict{String,Any}("k0" => k0, "gradient_norm" => Dict("LWP" => sqrt(sum(abs2, gL)), "DWP" => sqrt(sum(abs2, gD))))
+        for f in fields_in
+            v = direction(f)
+            ad = Dict("dJ_LWP" => sum(gL .* v), "dJ_DWP" => sum(gD .* v))
+            ad["dJ"] = ad["dJ_LWP"] + ad["dJ_DWP"]
+            fdd = Dict{String,Any}()
+            for ε in eps_list
+                Jp = objective(native_suffix_records(ε .* v, k0))
+                Jm = objective(native_suffix_records(-ε .* v, k0))
+                dL = (Jp.J_LWP - Jm.J_LWP) / 2ε
+                dD = (Jp.J_DWP - Jm.J_DWP) / 2ε
+                fdd[string(ε)] = Dict("dJ_LWP" => dL, "dJ_DWP" => dD, "dJ" => dL + dD)
+                println("PHASE SFX K=$K $f eps=$ε fd dJ_LWP=$dL dJ_DWP=$dD | ad dJ_LWP=$(ad["dJ_LWP"]) dJ_DWP=$(ad["dJ_DWP"])")
+                flush(stdout)
+            end
+            entry[f] = Dict("ad" => ad, "fd" => fdd)
+            sfx["K$(K)"] = entry
+            results["SFX"] = sfx
+            save_ma30()
+        end
+    end
+    results["SFX_norms"] = Dict(k => v for (k, v) in norms if !startswith(k, "kept_"))
+    save_ma30()
+    serialize(joinpath(output, "sfx_gradients.jls"), (; Ks, k0s, kept = Dict(k => v for (k, v) in norms if startswith(k, "kept_")),
+        fields = fields_in, z = zc, scope = "suffix conditional derivative of the full-window MA30 objective"))
+    println("MA30_CHAIN_DONE (suffix diagnosis)")
+    exit()
+end
 
 # Last minute: reseed check (combined seed against the sum of the component sweeps) and repeat check.
 last_s = @elapsed g_last, λ_last, exec_last = reverse_sweeps(cvjp, [minutes], (:LWP, :DWP, :J); checks = true)

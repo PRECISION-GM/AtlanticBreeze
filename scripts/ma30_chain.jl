@@ -418,6 +418,12 @@ function print_field_report(label, rep)
     end
     println("PHASE P2F $label cos_zenith_workspace ", rep["cos_zenith_workspace"])
 end
+# Localization knobs (diagnostic only; gate thresholds unchanged): per-field reports for the first
+# ATLANTIC_P2_FIELD_BLOCKS continuous blocks, reloaded blocks at ATLANTIC_P2_OFFSETS within each minute.
+P2_FIELD_BLOCKS = parse(Int, get(ENV, "ATLANTIC_P2_FIELD_BLOCKS", "3"))
+P2_OFFSETS = parse.(Int, split(get(ENV, "ATLANTIC_P2_OFFSETS", "1,16"), ","))
+results["P2_field_blocks"] = P2_FIELD_BLOCKS
+results["P2_offsets"] = P2_OFFSETS
 # Continuous lockstep from the window IC: native and compiled chains advance block by block, each carrying its
 # own state (and Gⁿ), compared at every block end.
 function lockstep!(steps)
@@ -432,7 +438,7 @@ function lockstep!(steps)
         tb = @elapsed (L, R) = cprimal(reactant_model, reactant_tendencies, reactant_controls, reactant_block_inputs(b), dt)
         sr, sn = snapshot(reactant_model), snapshot(m)
         c = compare_checkpoints(sr, sn)
-        if b <= 3
+        if b <= P2_FIELD_BLOCKS
             rep = field_report(sr, sn, reactant_model, m)
             results["P2_continuous_fields_block$(b)"] = rep
             print_field_report("continuous block $b", rep)
@@ -444,7 +450,7 @@ function lockstep!(steps)
             "tendency_worst_rel" => c.worst_tendency, "exec_s" => tb,
             "finite" => c.all_finite && isfinite(Float64(L)) && all(isfinite, Array(R)),
         )
-        (b <= 3 || b % 30 == 0 || b == steps) &&
+        (b <= max(3, P2_FIELD_BLOCKS) || b % 30 == 0 || b == steps) &&
             println("PHASE P2c block $b compiled continuous vs native: lwp_rel=$rel_L rain_rel=$rel_R ", summary_line(c), " exec_s=$tb")
     end
     save_ma30()
@@ -453,7 +459,7 @@ end
 function reloaded!(minute_list)
     m = native_model
     xd = on_n(x0)
-    for k in minute_list, j in unique([1, min(16, per_record)])   # block 1 of a minute includes a radiation update, block 16 not
+    for k in minute_list, j in unique(min.(P2_OFFSETS, per_record))   # block 1 of a minute includes a radiation update, block 16 not
         entries, _ = minute_entries(k)
         b = (k - 1) * per_record + j
         s = entries[j]

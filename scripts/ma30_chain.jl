@@ -134,7 +134,7 @@ restart_check = get(ENV, "ATLANTIC_RESTART_CHECK", "false") == "true"
 # Diagnostic: run the reloaded single-block parity checks in a P2-only job (no reverse pass).
 p2_reloaded_only = get(ENV, "ATLANTIC_P2_RELOADED", "false") == "true"
 baseline_s = @elapsed baseline =
-    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || "SFX" in phases || "SFXN" in phases || "LOC" in phases || restart_check || p2_reloaded_only)
+    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || "SFX" in phases || "SFXN" in phases || "SFXD" in phases || "LOC" in phases || restart_check || p2_reloaded_only)
 frozen = reduce(hcat, baseline.base)                       # nx × nrec
 ncols = [count(>(0), frozen[:, n]) for n = 1:nrec]
 dwp_weights = zeros(nx, nz, nrec)   # per record: 1000 dz_k for k below the frozen base, / number of cloudy columns
@@ -159,9 +159,14 @@ J_baseline = objective(baseline)
 seed_L = (2 / count(L_mask)) .* (ML' * ((ML * baseline.lwp .- obs_L[L_mask]) ./ 100)) ./ 100
 seed_D = (2 / count(D_mask)) .* (MD' * (MD * replace(dwp_records(baseline.rain), NaN => 0.0) .- obs_D[D_mask]))
 record_of_block(b) = b % per_record == 0 ? b ÷ per_record + 1 : 0
+# SFXD isolated-record objectives (distinct from the full-window MA30 objective): J_LWPrec = lwp[R] (record
+# LWP, units of baseline.lwp) and J_DWPrec = dwp_records(rain)[R] (record transect DWP), R = ATLANTIC_SFXD_RECORD.
+SFXD_RECORD = parse(Int, get(ENV, "ATLANTIC_SFXD_RECORD", string(nrec)))
 function block_seed(b, component)
     n = record_of_block(b)
     n == 0 && return (0.0, zeros(nx, nz))
+    component === :LWPrec && return (n == SFXD_RECORD ? 1.0 : 0.0, zeros(nx, nz))
+    component === :DWPrec && return (0.0, n == SFXD_RECORD ? copy(dwp_weights[:, :, n]) : zeros(nx, nz))
     gL = component in (:LWP, :J) ? seed_L[n] : 0.0
     gD = component in (:DWP, :J) ? seed_D[n] .* dwp_weights[:, :, n] : zeros(nx, nz)
     return (gL, gD)
@@ -252,6 +257,62 @@ function native_suffix_records(x, k0)
         end
     end
     return (; lwp, rain)
+end
+# ---- SFXD native prerequisites (before any compile; stop and retain on failure) ----
+# Objectives on suffix records r: full-window MA30 (J_LWP, J_DWP: the original masks, frozen base, seeds) and
+# the isolated record R (J_LWPrec, J_DWPrec), saved distinctly.
+sfxd_objectives(r) = (o = objective(r); (; J_LWP = o.J_LWP, J_DWP = o.J_DWP, J_LWPrec = r.lwp[SFXD_RECORD],
+    J_DWPrec = dwp_records(r.rain)[SFXD_RECORD]))
+const SFXD_COMPONENTS = (:J_LWP, :J_DWP, :J_LWPrec, :J_DWPrec)
+const SFXD_SEEDS = Dict(:J_LWP => :LWP, :J_DWP => :DWP, :J_LWPrec => :LWPrec, :J_DWPrec => :DWPrec)
+nestdiff(a, b) = eltype(a) <: AbstractArray ? maximum(nestdiff.(a, b)) : maximum(abs.(a .- b))
+if "SFXD" in phases
+    Ks_d = parse.(Int, split(get(ENV, "ATLANTIC_SFX_MINUTES", "1,2,3,4,5"), ","))
+    k0s_d = [minutes - K + 1 for K in Ks_d]
+    (1 <= SFXD_RECORD <= nrec) || error("ATLANTIC_SFXD_RECORD out of range")
+    pre = Dict{String,Any}("record" => SFXD_RECORD, "record_utc" => h[SFXD_RECORD],
+        "record_in_L_mask" => L_mask[SFXD_RECORD], "record_in_D_mask" => D_mask[SFXD_RECORD],
+        "record_cloudy_columns" => ncols[SFXD_RECORD], "Ks" => Ks_d, "k0s" => k0s_d,
+        "seed_check_worst_rel" => results["seed_check_worst_rel"],
+        "units" => Dict("J_LWP" => "mean square of (M·lwp - obs)/100 over L_mask (dimensionless as in objective)",
+            "J_DWP" => "mean square of (M·DWP - obs) over D_mask", "J_LWPrec" => "baseline.lwp record units",
+            "J_DWPrec" => "dwp_records units (1000 dz-weighted transect rain / cloudy columns)",
+            "controls" => INPUT_UNITS, "direction_scale" => INPUT_SCALE),
+        "masks_fingerprint" => string(hash(Float64.(vcat(L_mask, D_mask, vec(frozen)))); base = 16))
+    ok = SFXD_RECORD > (minutes - maximum(Ks_d) + 1) && ncols[SFXD_RECORD] > 0
+    for (K, k0) in zip(Ks_d, k0s_d)
+        z = zeros(number_of_controls)
+        r0 = native_suffix_records(z, k0); r0b = native_suffix_records(z, k0)
+        zd = Dict("lwp_vs_baseline" => nestdiff(r0.lwp, baseline.lwp), "rain_vs_baseline" => nestdiff(r0.rain, baseline.rain),
+            "repeat_lwp" => nestdiff(r0.lwp, r0b.lwp), "repeat_rain" => nestdiff(r0.rain, r0b.rain),
+            "prefix_identical" => r0.lwp[1:k0] == baseline.lwp[1:k0])
+        s = baseline.checkpoints[k0]
+        zd["entry_state_fingerprint"] = string(hash([s.state[n] for n in sort(collect(keys(s.state)))]); base = 16)
+        zd["entry_has_Gn"] = !isempty(s.G)
+        pre["K$(K)"] = zd
+        global ok &= all(zd[k] == 0 for k in ("lwp_vs_baseline", "rain_vs_baseline", "repeat_lwp", "repeat_rain")) && zd["prefix_identical"]
+        println("PHASE SFXD prereq K=$K k0=$k0 ", zd)
+    end
+    # Actual radiation-update evidence along the native zero-control suffix (longest K): per block, max change
+    # of each radiation flux field relative to the previous block end.
+    let m = native_model, k0 = minimum(k0s_d), s = baseline.checkpoints[minimum(k0s_d)]
+        load!(m, s, put_native!); G = checkpoint_tendencies(s, m); xd = on_n(zeros(number_of_controls))
+        prev = snapshot(m); upd = Int[]
+        fluxkeys = [n for n in keys(prev.state) if occursin("flux", String(n))]
+        for b = ((k0 - 1) * per_record + 1):nb
+            block_primal(m, G, xd, native_block_inputs(b), dt); G = copy_tendencies(m)
+            cur = snapshot(m)
+            any(maximum(abs.(cur.state[n] .- prev.state[n])) > 0 for n in fluxkeys) && push!(upd, b)
+            prev = cur
+        end
+        pre["radiation_update_blocks"] = upd
+        pre["radiation_flux_fields"] = String.(fluxkeys)
+        println("PHASE SFXD radiation flux fields changed at blocks ", upd)
+    end
+    pre["passed"] = ok
+    results["SFXD_prereq"] = pre
+    save_ma30()
+    ok || (println("MA30_CHAIN_DONE (SFXD prerequisites FAILED; retained, no compile)"); exit())
 end
 # ---- native directional finite differences ----
 fd = Dict{String,Any}()
@@ -401,7 +462,7 @@ if "SFXN" in phases
     println("MA30_CHAIN_DONE (native suffix audit)")
     exit()
 end
-("P2" in phases || "P3" in phases || "LOC" in phases) || (println("MA30_CHAIN_DONE (native)"); exit())
+("P2" in phases || "P3" in phases || "LOC" in phases || "SFXD" in phases) || (println("MA30_CHAIN_DONE (native)"); exit())
 
 # ---- compiled side ----
 x0 = zeros(number_of_controls)
@@ -457,10 +518,12 @@ function localize_minute!(cprimal1, k)
     load!(m, s, put_native!)
     G = checkpoint_tendencies(s, m)
     n1 = Any[]
+    n1cz = Any[]   # native cos(zenith) workspace after each step (the field report otherwise sees the terminal native workspace)
     for j = 1:B
         block_primal(m, G, xd, step_inputs(native_block_inputs, k, j), dt)
         G = copy_tendencies(m)
         push!(n1, snapshot(m))
+        push!(n1cz, Array(cos_zenith_array(m)))
     end
     load_compiled!(s)
     cprimal(reactant_model, reactant_tendencies, reactant_controls, reactant_block_inputs(k), dt)
@@ -476,6 +539,11 @@ function localize_minute!(cprimal1, k)
         c = compare_checkpoints(c1, n1[j])
         push!(worst, c.worst_state)
         rep = field_report(c1, n1[j], reactant_model, m)
+        let cr = Array(cos_zenith_array(reactant_model))
+            rep["cos_zenith_workspace"] = Dict("abs" => maximum(abs.(cr .- n1cz[j])), "compiled" => cr[1], "native" => n1cz[j][1])
+        end
+        rep["clock"] = Dict("time_c" => c1.time, "time_n" => n1[j].time, "iter_c" => c1.iteration, "iter_n" => n1[j].iteration)
+        rep["finite"] = c.all_finite
         results["LOC_minute$(k)_step$(j)_c1_vs_n1"] = rep
         print_field_report("LOC minute $k step $j c1 vs n1 (iter $(c1.iteration) vs $(n1[j].iteration))", rep)
         j == B && (c1last = c1)
@@ -494,12 +562,26 @@ function localize_minute!(cprimal1, k)
         cc = snapshot(reactant_model)
         c = compare_checkpoints(cc, nn)
         rep = field_report(cc, nn, reactant_model, m)
+        cb = compare_checkpoints(nn, n1[j])
+        clock_ok = cc.time == nn.time && cc.iteration == nn.iteration && nn.time == n1[j].time && nn.iteration == n1[j].iteration
+        rep["clock"] = Dict("time_c" => cc.time, "time_n" => nn.time, "iter_c" => cc.iteration, "iter_n" => nn.iteration, "matched" => clock_ok)
+        rep["finite"] = c.all_finite && all(all(isfinite, a) for a in values(nn.state))
         results["LOC_minute$(k)_reload_step$(j)"] = rep
-        println("PHASE LOC minute $k reloaded step $j state_worst_rel=$(c.worst_state) native-bitwise-vs-chain=$(compare_checkpoints(nn, n1[j]).worst_state)")
+        println("PHASE LOC minute $k reloaded step $j state_worst_rel=$(c.worst_state) Gⁿ_worst_rel=$(c.worst_tendency) finite=$(rep["finite"]) clock_matched=$clock_ok (t $(cc.time)/$(nn.time) it $(cc.iteration)/$(nn.iteration)) native-bitwise-vs-chain state=$(cb.worst_state) Gⁿ=$(cb.worst_tendency)")
         print_field_report("LOC minute $k reloaded step $j", rep)
-        for p in probes, (name, A) in nn.state
+        # probe cells: the requested ones plus the argmax cell of the worst state field and of the worst Gⁿ field
+        auto = Any[]
+        for (kind, dd) in (("state", c.state_differences), ("G", c.tendency_differences))
+            isempty(dd) && continue
+            wn = argmax(dd); key = "$(kind):$(wn)"
+            haskey(rep, key) && push!(auto, rep[key]["argmax"])
+        end
+        for p in unique(vcat(probes, auto))
             pin = CartesianIndex(Tuple(p))
-            println("PHASE LOC probe minute $k step $j cell $p $name entry=$(sj.state[name][pin]) native=$(A[pin]) compiled=$(cc.state[name][pin]) diff=$(cc.state[name][pin] - A[pin])")
+            for (kind, src, dst, ent) in (("state", nn.state, cc.state, sj.state), ("G", nn.G, cc.G, sj.G)), (name, A) in src
+                checkbounds(Bool, A, pin) || continue
+                println("PHASE LOC probe minute $k step $j cell $p $kind:$name entry=$(ent[name][pin]) native=$(A[pin]) compiled=$(dst[name][pin]) diff=$(dst[name][pin] - A[pin])")
+            end
         end
     end
     for (lab, a, b) in (("n1x60_vs_n60", n1[end], n60), ("c60_vs_n60", c60, n60), ("c1x60_vs_n60", c1last, n60), ("c60_vs_c1x60", c60, c1last))
@@ -618,7 +700,7 @@ if "LOC" in phases
     exit(0)
 end
 lockstep!(min(nb, parse(Int, get(ENV, "ATLANTIC_P2_STEPS", "120"))))
-("P3" in phases || "SFX" in phases || p2_reloaded_only) && reloaded!(parse.(Int, split(get(ENV, "ATLANTIC_P2_MINUTES", join(unique([1, 2, minutes ÷ 3, (minutes + 1) ÷ 2, minutes - 1, minutes]), ",")), ",")))
+("P3" in phases || "SFX" in phases || "SFXD" in phases || p2_reloaded_only) && reloaded!(parse.(Int, split(get(ENV, "ATLANTIC_P2_MINUTES", join(unique([1, 2, minutes ÷ 3, (minutes + 1) ÷ 2, minutes - 1, minutes]), ",")), ",")))
 
 # Gate. The reverse pass starts every block VJP from a native entry state, so the reloaded single-block
 # comparisons carry the parity tolerance (1e-8). The continuous lockstep measures how compiled/native
@@ -641,7 +723,57 @@ results["continuous_tolerance"] = continuous_tolerance
 results["parity_gate_passed"] = parity_passed
 save_ma30()
 println("PHASE GATE parity_passed=$parity_passed reloaded_tolerance=$parity_tolerance continuous_tolerance=$continuous_tolerance")
-(("P3" in phases || "SFX" in phases) && parity_passed) || (println("MA30_CHAIN_DONE (no reverse)"); exit())
+(("P3" in phases || "SFX" in phases || "SFXD" in phases) && parity_passed) || (println("MA30_CHAIN_DONE (no reverse)"); exit())
+
+# ---- SFXD matched native/compiled suffix primal evidence and FD on both maps (before the VJP compile) ----
+function compiled_suffix_records(x, k0)
+    load_compiled!(baseline.checkpoints[k0])
+    xr = on_r(x)
+    lwp = baseline.lwp[1:k0]; rain = baseline.rain[1:k0]
+    for b = ((k0 - 1) * per_record + 1):nb
+        b > (k0 - 1) * per_record + 1 && is_split(reactant_model) &&
+            foreach(n -> put_r!(reactant_tendencies[n], Array(parent(Gn(reactant_model)[n]))), keys(reactant_tendencies))
+        (L, R) = cprimal(reactant_model, reactant_tendencies, xr, reactant_block_inputs(b), dt)
+        b % per_record == 0 && (push!(lwp, Float64(L)); push!(rain, Array(R)))
+    end
+    return (; lwp, rain)
+end
+sfxd_eps = parse.(Float64, split(get(ENV, "ATLANTIC_TAYLOR_EPS", "1,0.3,0.1,0.03,0.01,0.003,0.001"), ","))
+sfxd_fd = Dict{String,Any}()
+if "SFXD" in phases
+    for (K, k0) in zip(Ks_d, k0s_d)
+        z = zeros(number_of_controls)
+        rn = native_suffix_records(z, k0); rc = compiled_suffix_records(z, k0); rc2 = compiled_suffix_records(z, k0)
+        on0 = sfxd_objectives(rn); oc0 = sfxd_objectives(rc)
+        pe = Dict{String,Any}("lwp_compiled_vs_native" => nestdiff(rc.lwp, rn.lwp), "rain_compiled_vs_native" => nestdiff(rc.rain, rn.rain),
+            "compiled_repeat_lwp" => nestdiff(rc.lwp, rc2.lwp), "compiled_repeat_rain" => nestdiff(rc.rain, rc2.rain),
+            "objectives_native" => Dict(String(c) => getfield(on0, c) for c in SFXD_COMPONENTS),
+            "objectives_compiled" => Dict(String(c) => getfield(oc0, c) for c in SFXD_COMPONENTS))
+        println("PHASE SFXD K=$K compiled-vs-native zero-control suffix primal: ", pe)
+        entry = Dict{String,Any}("primal" => pe)
+        for f in fields_in
+            v = direction(f); rows = Dict{String,Any}()
+            for ε in sfxd_eps
+                np = sfxd_objectives(native_suffix_records(ε .* v, k0)); nm = sfxd_objectives(native_suffix_records(-ε .* v, k0))
+                cp = sfxd_objectives(compiled_suffix_records(ε .* v, k0)); cm = sfxd_objectives(compiled_suffix_records(-ε .* v, k0))
+                row = Dict{String,Any}()
+                for c in SFXD_COMPONENTS
+                    row[String(c)] = Dict("native_central" => (getfield(np, c) - getfield(nm, c)) / 2ε,
+                        "compiled_central" => (getfield(cp, c) - getfield(cm, c)) / 2ε,
+                        "native_plus_minus_J0" => getfield(np, c) - getfield(on0, c),
+                        "compiled_plus_minus_J0" => getfield(cp, c) - getfield(oc0, c))
+                end
+                rows[string(ε)] = row
+                println("PHASE SFXD FD K=$K $f eps=$ε ", join(("$(c): n=$(row[String(c)]["native_central"]) c=$(row[String(c)]["compiled_central"])" for c in SFXD_COMPONENTS), " "))
+                flush(stdout)
+            end
+            entry[f] = rows
+            sfxd_fd["K$(K)"] = entry
+            results["SFXD_fd"] = sfxd_fd
+            save_ma30()
+        end
+    end
+end
 
 # ---- reverse sweeps ----
 model_adjoint = Enzyme.make_zero(reactant_model)
@@ -663,7 +795,7 @@ sum_tree(a, b) = (; state = map(+, a.state, b.state), G = map(+, a.G, b.G))
 # Reverse through `minute_list` (descending), one VJP per block and component, from the native entry states
 # recomputed per minute. `vjp` is the compiled VJP or, for the dry run, a stub with the same signature.
 # Returns the accumulated control gradients and the adjoint carried into the earliest block.
-function reverse_sweeps(vjp, minute_list, components; λ_start = nothing, checks = false, keep = Int[], norms = Dict())
+function reverse_sweeps(vjp, minute_list, components; λ_start = nothing, checks = false, keep = Int[], norms = Dict(), block_norms = nothing)
     grad = Dict(c => zeros(number_of_controls) for c in components)
     λ = Dict(c => (λ_start === nothing ? λ0 : λ_start[c]) for c in components)
     exec = Float64[]
@@ -690,6 +822,13 @@ function reverse_sweeps(vjp, minute_list, components; λ_start = nothing, checks
                 end
                 grad[c] .+= g
                 λ[c] = adjoint_of_carried()
+                if block_norms !== nothing && vjp !== stub_vjp
+                    hb = host(λ[c])
+                    block_norms["b$(b)_$(c)"] = Dict("control_increment_norm" => sqrt(sum(abs2, g)),
+                        "lambda_state" => Dict(String(n) => sqrt(sum(abs2, a)) for (n, a) in pairs(hb.state)),
+                        "lambda_G" => Dict(String(n) => sqrt(sum(abs2, a)) for (n, a) in pairs(hb.G)),
+                        "finite" => all(isfinite, g) && all(a -> all(isfinite, a), values(hb.state)))
+                end
             end
         end
         if vjp !== stub_vjp && k in keep
@@ -737,6 +876,53 @@ vc = @elapsed cvjp = with_large_stack(
 results["vjp_compile_s"] = vc
 save_ma30()
 note("compiled block VJP"; vc)
+
+# ---- SFXD reverse (one bounded process, executable reused) and disagreement/onset criterion ----
+# Criterion (diagnoses disagreement and its onset K; not uniquely an AD defect): for component c, field f,
+#   spread = max-min of native central FD over ε ≤ 0.1; flag if |AD − FDn(0.01)| > max(5·spread, 1e-3·|FDn|).
+#   Function mismatch is flagged separately when |FDc − FDn| exceeds the same bound (compiled map ≠ native map),
+#   which points away from reverse bookkeeping.
+if "SFXD" in phases
+    bn = Dict{String,Any}(); nrm = Dict{String,Any}()
+    comps = Tuple(SFXD_SEEDS[c] for c in SFXD_COMPONENTS)
+    t = @elapsed g_d, _, exec_d = reverse_sweeps(cvjp, minutes:-1:minimum(k0s_d), comps; keep = k0s_d, norms = nrm, block_norms = bn)
+    results["SFXD_reverse_s"] = t
+    results["SFXD_vjp_executions"] = length(exec_d)
+    results["SFXD_block_norms"] = bn
+    results["SFXD_minute_norms"] = Dict(k => v for (k, v) in nrm if !startswith(k, "kept_"))
+    cmp = Dict{String,Any}()
+    small = filter(<=(0.1), sfxd_eps); ref_ε = string(sfxd_eps[argmin(abs.(sfxd_eps .- 0.01))])
+    for (K, k0) in zip(Ks_d, k0s_d), f in fields_in, c in SFXD_COMPONENTS
+        kept = nrm["kept_$(k0)"][SFXD_SEEDS[c]]
+        ad = sum(kept .* direction(f))
+        fdn = [sfxd_fd["K$(K)"][f][string(ε)][String(c)]["native_central"] for ε in small]
+        fdc = [sfxd_fd["K$(K)"][f][string(ε)][String(c)]["compiled_central"] for ε in small]
+        n_ref = sfxd_fd["K$(K)"][f][ref_ε][String(c)]["native_central"]
+        c_ref = sfxd_fd["K$(K)"][f][ref_ε][String(c)]["compiled_central"]
+        spread = maximum(fdn) - minimum(fdn)
+        bound = max(5spread, 1e-3abs(n_ref))
+        taylor = [abs(sfxd_fd["K$(K)"][f][string(ε)][String(c)]["native_plus_minus_J0"] - ε * ad) for ε in sfxd_eps]
+        cmp["K$(K)_$(f)_$(c)"] = Dict("ad" => ad, "fd_native_ref" => n_ref, "fd_compiled_ref" => c_ref, "spread_native" => spread,
+            "bound" => bound, "ad_vs_native_flag" => abs(ad - n_ref) > bound, "compiled_vs_native_flag" => abs(c_ref - n_ref) > bound,
+            "ad_vs_compiled_flag" => abs(ad - c_ref) > max(5(maximum(fdc) - minimum(fdc)), 1e-3abs(c_ref)),
+            "taylor_native" => taylor, "eps" => sfxd_eps)
+        println("PHASE SFXD CMP K=$K $f $c ad=$ad fdn=$n_ref fdc=$c_ref spread=$spread flags ad/n=$(abs(ad - n_ref) > bound) c/n=$(abs(c_ref - n_ref) > bound)")
+    end
+    results["SFXD_compare"] = cmp
+    onset = Dict{String,Any}()
+    for c in SFXD_COMPONENTS
+        i = findfirst(K -> any(f -> cmp["K$(K)_$(f)_$(c)"]["ad_vs_native_flag"], fields_in), Ks_d)
+        onset[String(c)] = i === nothing ? "none" : Ks_d[i]
+    end
+    results["SFXD_onset_K"] = onset
+    results["SFXD_scope"] = "suffix conditional derivatives, full-window MA30 and isolated record $(SFXD_RECORD), state at k0 fixed; diagnostic of disagreement/onset, not validation"
+    save_ma30()
+    serialize(joinpath(output, "sfxd_gradients.jls"), (; Ks = Ks_d, k0s = k0s_d, record = SFXD_RECORD,
+        kept = Dict(k => v for (k, v) in nrm if startswith(k, "kept_")), fields = fields_in, z = zc, components = SFXD_COMPONENTS))
+    println("PHASE SFXD onset ", onset)
+    println("MA30_CHAIN_DONE (SFXD)")
+    exit()
+end
 
 # ---- suffix diagnosis of the reverse chain ----
 # For K in ATLANTIC_SFX_MINUTES (default 1,5,30): the derivative of the full-window MA30 objective (its

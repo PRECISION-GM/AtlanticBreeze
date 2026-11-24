@@ -440,6 +440,27 @@ function localize_minute!(cprimal1, k)
         j == B && (c1last = c1)
     end
     results["LOC_minute$(k)_c1_vs_n1_worst_state"] = worst
+    # Reloaded single steps from the exact native step states (identical compiled/native input), with every
+    # carried field printed at the probe cells (ATLANTIC_LOC_PROBE "i,j,k;i,j,k").
+    probes = [parse.(Int, split(c, ",")) for c in split(get(ENV, "ATLANTIC_LOC_PROBE", ""), ";") if !isempty(c)]
+    for j in parse.(Int, split(get(ENV, "ATLANTIC_LOC_RELOAD", ""), ",", keepempty = false))
+        sj = j == 1 ? s : n1[j-1]
+        load!(m, sj, put_native!)
+        block_primal(m, checkpoint_tendencies(sj, m), xd, step_inputs(native_block_inputs, k, j), dt)
+        nn = snapshot(m)
+        load_compiled!(sj)
+        cprimal1(reactant_model, reactant_tendencies, reactant_controls, step_inputs(reactant_block_inputs, k, j), dt)
+        cc = snapshot(reactant_model)
+        c = compare_checkpoints(cc, nn)
+        rep = field_report(cc, nn, reactant_model, m)
+        results["LOC_minute$(k)_reload_step$(j)"] = rep
+        println("PHASE LOC minute $k reloaded step $j state_worst_rel=$(c.worst_state) native-bitwise-vs-chain=$(compare_checkpoints(nn, n1[j]).worst_state)")
+        print_field_report("LOC minute $k reloaded step $j", rep)
+        for p in probes, (name, A) in nn.state
+            pin = CartesianIndex(Tuple(p))
+            println("PHASE LOC probe minute $k step $j cell $p $name entry=$(sj.state[name][pin]) native=$(A[pin]) compiled=$(cc.state[name][pin]) diff=$(cc.state[name][pin] - A[pin])")
+        end
+    end
     for (lab, a, b) in (("n1x60_vs_n60", n1[end], n60), ("c60_vs_n60", c60, n60), ("c1x60_vs_n60", c1last, n60), ("c60_vs_c1x60", c60, c1last))
         c = compare_checkpoints(a, b)
         rep = field_report(a, b, reactant_model, m)

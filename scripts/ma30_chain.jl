@@ -421,6 +421,114 @@ function bounded_update()
     return upd
 end
 "UPD" in phases && bounded_update()
+
+# ---- CAL: empirical native-loss calibration (NOT validated-gradient optimization; no AD, no UPD guard bypass) ----
+# Gregory/Codex Nov24 authorization. Reduced basis: the documented uniform T and q directions direction(f)
+# (INPUT_SCALE per scale unit: 1 K/day, 1 g/kg/day; height taper clamp(1 - z/3000, 0, 1); uniform over all active
+# time knots; perturbation added to the base forcing). Search direction from EXISTING same-function full128
+# native FD (ATLANTIC_CAL_G "T:g,q:g", dJ per scale unit), used only as a heuristic. Box: |Δ| <= ATLANTIC_CAL_BOX
+# scale units (0.1 K/day, 0.1 g/kg/day) at every knot. Candidates accepted only on an actual native decrease of
+# the SAME combined MA30 LWP+DWP objective (baseline masks, frozen base, weights, IC, Gⁿ, radiation, substeps)
+# larger than the measured repeat/arithmetic floor; the accepted candidate is repeated independently.
+if "CAL" in phases
+    cal = Dict{String,Any}("kind" => "empirical native-loss calibration (not validated AD)", "fields" => ["T", "q"],
+        "scales" => Dict(f => INPUT_SCALE[f] for f in ("T", "q")), "units" => Dict(f => INPUT_UNITS[f] for f in ("T", "q")),
+        "basis" => "direction(f): INPUT_SCALE[f]*clamp(1 - z/3000, 0, 1): vertically TAPERED (1 at surface to 0 at 3 km), constant across active time knots",
+        "active_knot_times_s" => results["active_knot_times_s"], "nz" => nz, "nk" => nk,
+        "fd_source" => get(ENV, "ATLANTIC_CAL_FD_SOURCE", "unspecified"),
+        "masks_fingerprint" => string(hash(Float64.(vcat(L_mask, D_mask, vec(frozen)))); base = 16),
+        "forcing_sha256" => results["forcing_sha256"], "window_state_sha256" => results["window_state_sha256"],
+        "substeps" => SUBSTEPS_SETTING, "dynamics" => String(ENV["ATLANTIC_DYNAMICS"]))
+    g = Dict(String(first(split(kv, ":"))) => parse(Float64, last(split(kv, ":"))) for kv in split(ENV["ATLANTIC_CAL_G"], ","))
+    box = parse(Float64, get(ENV, "ATLANTIC_CAL_BOX", "0.1"))
+    alphas = parse.(Float64, split(get(ENV, "ATLANTIC_CAL_ALPHAS", "1,0.5,0.25,0.125"), ","))
+    cal["fd_gradient_per_scale_unit"] = g; cal["box_scale_units"] = box; cal["alphas"] = alphas
+    Jsum(o) = o.J_LWP + o.J_DWP
+    J0 = J_baseline
+    # baseline repeat (consistency and floor)
+    r_rep = native_records(zeros(number_of_controls))
+    Jrep = objective(r_rep)
+    floor_ = max(abs(Jsum(Jrep) - Jsum(J0)), 1e3 * eps() * Jsum(J0))
+    cal["baseline"] = Dict("J_LWP" => J0.J_LWP, "J_DWP" => J0.J_DWP, "J" => Jsum(J0))
+    cal["baseline_repeat"] = Dict("J_LWP" => Jrep.J_LWP, "J_DWP" => Jrep.J_DWP, "J" => Jsum(Jrep),
+        "lwp_max_diff" => maximum(abs.(r_rep.lwp .- baseline.lwp)), "bitwise" => r_rep.lwp == baseline.lwp && r_rep.rain == baseline.rain)
+    cal["floor"] = floor_
+    println("PHASE CAL baseline J=$(Jsum(J0)) repeat J=$(Jsum(Jrep)) floor=$floor_ bitwise=$(cal["baseline_repeat"]["bitwise"])")
+    finite_rec(r) = all(isfinite, r.lwp) && all(a -> all(isfinite, a), r.rain)
+    # Reconstructable forcing: full T/q input series as held by the native model after a run (base + increment;
+    # parent arrays incl. halos), plus the increment on (z, active knot time) coordinates.
+    forcing_now() = Dict(f => Array(parent(getproperty(input_series_of(native_model), Symbol(f)).data)) for f in ("T", "q"))
+    coords = (; z = zc, ftimes, active, active_times_s = ftimes[active], series_note = "parent arrays (with halos) of input_series_of(m).T/.q, time axis = ftimes")
+    serialize(joinpath(output, "cal_baseline_forcing.jls"), (; forcing = forcing_now(), coords, units = INPUT_UNITS))
+    # Prerequisite gate: baseline and repeat finite, bitwise-consistent records.
+    prereq = finite_rec(baseline) && finite_rec(r_rep) && cal["baseline_repeat"]["bitwise"] && isfinite(Jsum(J0))
+    cal["prerequisite_passed"] = prereq
+    if !prereq
+        cal["stop_reason"] = "baseline/repeat not finite or not bitwise consistent"
+        results["CAL"] = cal; save_ma30()
+        println("PHASE CAL STOP prerequisite failed: ", cal["stop_reason"]); println("MA30_CHAIN_DONE (CAL prerequisite failed)"); exit()
+    end
+    s_vec = vcat([fill(INPUT_SCALE[f], nz * nk) for f in fields_in]...)
+    function check_bounds(x)
+        δ = x ./ s_vec
+        per = Dict(f => maximum(abs.(blk(δ, i))) for (i, f) in enumerate(fields_in))
+        ok = all(isfinite, x) && all(per[f] <= box * (1 + 1e-12) for f in ("T", "q")) &&
+            all(per[f] == 0 for f in fields_in if !(f in ("T", "q")))
+        return ok, per
+    end
+    # control-application check: the T/q directions change only their own blocks
+    let (okT, _) = check_bounds(box .* direction("T")), (okq, _) = check_bounds(box .* direction("q"))
+        cal["control_application_check"] = okT && okq
+        (okT && okq) || error("CAL control-application/bounds check failed")
+    end
+    m_ = max(abs(g["T"]), abs(g["q"]))
+    coef_comb = Dict("T" => -box * g["T"] / m_, "q" => -box * g["q"] / m_)
+    plans = [("combined", coef_comb)]
+    push!(plans, ("coordinate_T", Dict("T" => -box * sign(g["T"]), "q" => 0.0)))
+    push!(plans, ("coordinate_q", Dict("T" => 0.0, "q" => -box * sign(g["q"]))))
+    trials = Any[]; accepted = nothing
+    for (name, coef) in plans, α in alphas
+        x = α * coef["T"] .* direction("T") .+ α * coef["q"] .* direction("q")
+        ok, per = check_bounds(x)
+        ok || error("CAL candidate outside box: $per")
+        t = @elapsed r = native_records(x)
+        fin = all(isfinite, r.lwp) && all(a -> all(isfinite, a), r.rain)
+        o = fin ? objective(r) : (; J_LWP = NaN, J_DWP = NaN)
+        dJ = Jsum(o) - Jsum(J0)
+        acc = fin && isfinite(dJ) && dJ < -floor_
+        tr = Dict{String,Any}("plan" => name, "alpha" => α, "coef_scale_units" => Dict(k => α * v for (k, v) in coef),
+            "max_abs_scale_units" => per, "finite" => fin, "J_LWP" => o.J_LWP, "J_DWP" => o.J_DWP, "J" => Jsum(o),
+            "dJ" => dJ, "dJ_LWP" => o.J_LWP - J0.J_LWP, "dJ_DWP" => o.J_DWP - J0.J_DWP,
+            "predicted_dJ_linear" => α * (coef["T"] * g["T"] + coef["q"] * g["q"]), "accepted" => acc, "seconds" => t)
+        push!(trials, tr)
+        println("PHASE CAL trial $name alpha=$α coefT=$(α*coef["T"]) coefq=$(α*coef["q"]) J=$(Jsum(o)) dJ=$dJ dJ_LWP=$(tr["dJ_LWP"]) dJ_DWP=$(tr["dJ_DWP"]) pred=$(tr["predicted_dJ_linear"]) accepted=$acc")
+        flush(stdout)
+        incr = Dict(f => reshape(blk(x, i), nz, nk) for (i, f) in enumerate(fields_in) if f in ("T", "q"))
+        serialize(joinpath(output, "cal_trial_$(length(trials)).jls"), (; name, α, coef, x, increment_z_by_knot = incr,
+            forcing = forcing_now(), coords, lwp = r.lwp, rain = r.rain, o))
+        cal["trials"] = trials; results["CAL"] = cal; save_ma30()
+        if acc
+            r2 = native_records(x); o2 = objective(r2)
+            rep_ok = finite_rec(r2) && isfinite(Jsum(o2)) && abs(Jsum(o2) - Jsum(J0) - dJ) <= floor_ && Jsum(o2) - Jsum(J0) < -floor_
+            tr["repeat"] = Dict("J" => Jsum(o2), "J_LWP" => o2.J_LWP, "J_DWP" => o2.J_DWP, "consistent" => rep_ok,
+                "bitwise" => r2.lwp == r.lwp && r2.rain == r.rain)
+            println("PHASE CAL accepted-candidate repeat J=$(Jsum(o2)) consistent=$rep_ok bitwise=$(tr["repeat"]["bitwise"])")
+            if rep_ok
+                global accepted = (; name, α, coef, x)
+                serialize(joinpath(output, "cal_accepted.jls"), (; name, α, coef, x, increment_z_by_knot = incr, forcing = forcing_now(), coords, fields = fields_in, z = zc, scales = INPUT_SCALE,
+                    units = INPUT_UNITS, J0, J = o, repeat = o2, floor = floor_))
+                break
+            end
+        end
+    end
+    cal["trials"] = trials
+    cal["accepted"] = accepted === nothing ? "none" : Dict("plan" => accepted.name, "alpha" => accepted.α)
+    cal["scope_note"] = "in-window empirical calibration of the fixed-IC 90-min objective; no observational generalization claimed"
+    results["CAL"] = cal; save_ma30()
+    println("PHASE CAL result accepted=$(cal["accepted"])")
+    println("MA30_CHAIN_DONE (CAL)")
+    exit()
+end
 # ---- SFXN: native suffix audit of saved suffix gradients (no compile) ----
 # (a) zero-control suffix records vs baseline (and a repeat) at each k0; (b) one-sided Taylor residuals
 # r(ε) = |J(εv) − J0 − ε·AD| per component for the saved AD (O(ε²) if AD is the derivative, O(ε) otherwise)

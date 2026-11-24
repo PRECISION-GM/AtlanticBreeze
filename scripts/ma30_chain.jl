@@ -372,8 +372,9 @@ if "SFXN" in phases
         z = zeros(number_of_controls)
         r0 = native_suffix_records(z, k0)
         r0b = native_suffix_records(z, k0)
-        zc0 = Dict("lwp_vs_baseline" => maximum(abs.(r0.lwp .- baseline.lwp)), "rain_vs_baseline" => maximum(abs.(r0.rain .- baseline.rain)),
-            "repeat_lwp" => maximum(abs.(r0.lwp .- r0b.lwp)), "repeat_rain" => maximum(abs.(r0.rain .- r0b.rain)))
+        maxdiff(a, b) = eltype(a) <: AbstractArray ? maximum(maxdiff.(a, b)) : maximum(abs.(a .- b))
+        zc0 = Dict("lwp_vs_baseline" => maxdiff(r0.lwp, baseline.lwp), "rain_vs_baseline" => maxdiff(r0.rain, baseline.rain),
+            "repeat_lwp" => maxdiff(r0.lwp, r0b.lwp), "repeat_rain" => maxdiff(r0.rain, r0b.rain))
         J0 = objective(r0)
         println("PHASE SFXN K=$K k0=$k0 zero-control: ", zc0, " J0 vs baseline dLWP=$(J0.J_LWP - J_baseline.J_LWP) dDWP=$(J0.J_DWP - J_baseline.J_DWP)")
         kept = sg.kept["kept_$(k0)"]

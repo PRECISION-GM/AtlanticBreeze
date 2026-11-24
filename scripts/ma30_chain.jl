@@ -416,7 +416,7 @@ function localize_minute!(cprimal1, k)
     load!(m, s, put_native!)
     G = checkpoint_tendencies(s, m)
     n1 = Any[]
-    for j = 1:per_record
+    for j = 1:B
         block_primal(m, G, xd, step_inputs(native_block_inputs, k, j), dt)
         G = copy_tendencies(m)
         push!(n1, snapshot(m))
@@ -427,7 +427,7 @@ function localize_minute!(cprimal1, k)
     load_compiled!(s)
     worst = Float64[]
     c1last = nothing
-    for j = 1:per_record
+    for j = 1:B
         j > 1 && is_split(reactant_model) &&
             foreach(n -> put_r!(reactant_tendencies[n], Array(parent(Gn(reactant_model)[n]))), keys(reactant_tendencies))
         cprimal1(reactant_model, reactant_tendencies, reactant_controls, step_inputs(reactant_block_inputs, k, j), dt)
@@ -437,7 +437,7 @@ function localize_minute!(cprimal1, k)
         rep = field_report(c1, n1[j], reactant_model, m)
         results["LOC_minute$(k)_step$(j)_c1_vs_n1"] = rep
         print_field_report("LOC minute $k step $j c1 vs n1 (iter $(c1.iteration) vs $(n1[j].iteration))", rep)
-        j == per_record && (c1last = c1)
+        j == B && (c1last = c1)
     end
     results["LOC_minute$(k)_c1_vs_n1_worst_state"] = worst
     for (lab, a, b) in (("n1x60_vs_n60", n1[end], n60), ("c60_vs_n60", c60, n60), ("c1x60_vs_n60", c1last, n60), ("c60_vs_c1x60", c60, c1last))

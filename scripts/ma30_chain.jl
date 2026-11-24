@@ -134,7 +134,7 @@ restart_check = get(ENV, "ATLANTIC_RESTART_CHECK", "false") == "true"
 # Diagnostic: run the reloaded single-block parity checks in a P2-only job (no reverse pass).
 p2_reloaded_only = get(ENV, "ATLANTIC_P2_RELOADED", "false") == "true"
 baseline_s = @elapsed baseline =
-    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || "SFX" in phases || "LOC" in phases || restart_check || p2_reloaded_only)
+    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || "SFX" in phases || "SFXN" in phases || "LOC" in phases || restart_check || p2_reloaded_only)
 frozen = reduce(hcat, baseline.base)                       # nx × nrec
 ncols = [count(>(0), frozen[:, n]) for n = 1:nrec]
 dwp_weights = zeros(nx, nz, nrec)   # per record: 1000 dz_k for k below the frozen base, / number of cloudy columns
@@ -360,6 +360,46 @@ function bounded_update()
     return upd
 end
 "UPD" in phases && bounded_update()
+# ---- SFXN: native suffix audit of saved suffix gradients (no compile) ----
+# (a) zero-control suffix records vs baseline (and a repeat) at each k0; (b) one-sided Taylor residuals
+# r(ε) = |J(εv) − J0 − ε·AD| per component for the saved AD (O(ε²) if AD is the derivative, O(ε) otherwise)
+# and central FD at the extended ε list, with the same conditional IC (record checkpoint k0), Gⁿ, masks, seeds.
+if "SFXN" in phases
+    sg = deserialize(ENV["ATLANTIC_SFX_GRADIENTS"])
+    eps_t = parse.(Float64, split(get(ENV, "ATLANTIC_TAYLOR_EPS", "1,0.3,0.1,0.03,0.01,0.003,0.001"), ","))
+    sfxn = Dict{String,Any}()
+    for (K, k0) in zip(sg.Ks, sg.k0s)
+        z = zeros(number_of_controls)
+        r0 = native_suffix_records(z, k0)
+        r0b = native_suffix_records(z, k0)
+        zc0 = Dict("lwp_vs_baseline" => maximum(abs.(r0.lwp .- baseline.lwp)), "rain_vs_baseline" => maximum(abs.(r0.rain .- baseline.rain)),
+            "repeat_lwp" => maximum(abs.(r0.lwp .- r0b.lwp)), "repeat_rain" => maximum(abs.(r0.rain .- r0b.rain)))
+        J0 = objective(r0)
+        println("PHASE SFXN K=$K k0=$k0 zero-control: ", zc0, " J0 vs baseline dLWP=$(J0.J_LWP - J_baseline.J_LWP) dDWP=$(J0.J_DWP - J_baseline.J_DWP)")
+        kept = sg.kept["kept_$(k0)"]
+        entry = Dict{String,Any}("zero_control" => zc0)
+        for f in fields_in
+            v = direction(f)
+            ad = (; LWP = sum(kept[:LWP] .* v), DWP = sum(kept[:DWP] .* v))
+            rows = Dict{String,Any}()
+            for ε in eps_t
+                Jp = objective(native_suffix_records(ε .* v, k0))
+                Jm = objective(native_suffix_records(-ε .* v, k0))
+                rL = abs(Jp.J_LWP - J0.J_LWP - ε * ad.LWP); rD = abs(Jp.J_DWP - J0.J_DWP - ε * ad.DWP)
+                cL = (Jp.J_LWP - Jm.J_LWP) / 2ε; cD = (Jp.J_DWP - Jm.J_DWP) / 2ε
+                rows[string(ε)] = Dict("taylor_LWP" => rL, "taylor_DWP" => rD, "central_LWP" => cL, "central_DWP" => cD)
+                println("PHASE SFXN K=$K $f eps=$ε taylor_LWP=$rL taylor_DWP=$rD central_LWP=$cL central_DWP=$cD ad_LWP=$(ad.LWP) ad_DWP=$(ad.DWP)")
+                flush(stdout)
+            end
+            entry[f] = Dict("ad_LWP" => ad.LWP, "ad_DWP" => ad.DWP, "eps" => rows)
+            sfxn["K$(K)"] = entry
+            results["SFXN"] = sfxn
+            save_ma30()
+        end
+    end
+    println("MA30_CHAIN_DONE (native suffix audit)")
+    exit()
+end
 ("P2" in phases || "P3" in phases || "LOC" in phases) || (println("MA30_CHAIN_DONE (native)"); exit())
 
 # ---- compiled side ----

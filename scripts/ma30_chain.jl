@@ -134,7 +134,7 @@ restart_check = get(ENV, "ATLANTIC_RESTART_CHECK", "false") == "true"
 # Diagnostic: run the reloaded single-block parity checks in a P2-only job (no reverse pass).
 p2_reloaded_only = get(ENV, "ATLANTIC_P2_RELOADED", "false") == "true"
 baseline_s = @elapsed baseline =
-    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || "SFX" in phases || restart_check || p2_reloaded_only)
+    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || "SFX" in phases || "LOC" in phases || restart_check || p2_reloaded_only)
 frozen = reduce(hcat, baseline.base)                       # nx × nrec
 ncols = [count(>(0), frozen[:, n]) for n = 1:nrec]
 dwp_weights = zeros(nx, nz, nrec)   # per record: 1000 dz_k for k below the frozen base, / number of cloudy columns
@@ -360,7 +360,7 @@ function bounded_update()
     return upd
 end
 "UPD" in phases && bounded_update()
-("P2" in phases || "P3" in phases) || (println("MA30_CHAIN_DONE (native)"); exit())
+("P2" in phases || "P3" in phases || "LOC" in phases) || (println("MA30_CHAIN_DONE (native)"); exit())
 
 # ---- compiled side ----
 x0 = zeros(number_of_controls)
@@ -392,6 +392,63 @@ pc = @elapsed cprimal = with_large_stack(
 results["primal_compile_s"] = pc
 save_ma30()
 note("compiled block primal"; pc)
+
+# ---- LOC: matched one-minute localization (diagnostic; gates and thresholds unchanged) ----
+# From the exact native record checkpoint k (entry state, clock, Gⁿ) and the same per-step SST/cos(zenith)
+# schedule, four one-minute paths: native B60 block, native 60 chained one-step blocks, compiled B60 block
+# (cprimal above) and compiled 60 chained one-step blocks (cprimal1, compiled in this process: executables
+# are not persisted across jobs). Per-step field reports compare compiled-1 vs native-1; end-of-minute
+# reports compare all pairs. Needs ATLANTIC_BLOCK=60.
+step_inputs(inputs, k, j) = merge(inputs(k), (; sst = to_device(inputs)(sst_block(k)[j:j]),
+    cosz = to_device(inputs)(cosz_block(k)[j:j]), stepidx = to_device(inputs)([1.0])))
+to_device(inputs) = inputs === reactant_block_inputs ? on_r : on_n
+function localize_minute!(cprimal1, k)
+    m = native_model
+    xd = on_n(x0)
+    s = baseline.checkpoints[k]
+    entry = Dict("time" => s.time, "iteration" => s.iteration, "block" => k,
+        "sst" => sst_block(k), "cosz" => cosz_block(k))
+    results["LOC_minute$(k)_entry"] = entry
+    println("PHASE LOC minute $k entry time=$(s.time) iteration=$(s.iteration) cosz[1]=$(cosz_block(k)[1]) cosz[60]=$(cosz_block(k)[end])")
+    load!(m, s, put_native!)
+    block_primal(m, checkpoint_tendencies(s, m), xd, native_block_inputs(k), dt)
+    n60 = snapshot(m)
+    load!(m, s, put_native!)
+    G = checkpoint_tendencies(s, m)
+    n1 = Any[]
+    for j = 1:per_record
+        block_primal(m, G, xd, step_inputs(native_block_inputs, k, j), dt)
+        G = copy_tendencies(m)
+        push!(n1, snapshot(m))
+    end
+    load_compiled!(s)
+    cprimal(reactant_model, reactant_tendencies, reactant_controls, reactant_block_inputs(k), dt)
+    c60 = snapshot(reactant_model)
+    load_compiled!(s)
+    worst = Float64[]
+    c1last = nothing
+    for j = 1:per_record
+        j > 1 && is_split(reactant_model) &&
+            foreach(n -> put_r!(reactant_tendencies[n], Array(parent(Gn(reactant_model)[n]))), keys(reactant_tendencies))
+        cprimal1(reactant_model, reactant_tendencies, reactant_controls, step_inputs(reactant_block_inputs, k, j), dt)
+        c1 = snapshot(reactant_model)
+        c = compare_checkpoints(c1, n1[j])
+        push!(worst, c.worst_state)
+        rep = field_report(c1, n1[j], reactant_model, m)
+        results["LOC_minute$(k)_step$(j)_c1_vs_n1"] = rep
+        print_field_report("LOC minute $k step $j c1 vs n1 (iter $(c1.iteration) vs $(n1[j].iteration))", rep)
+        j == per_record && (c1last = c1)
+    end
+    results["LOC_minute$(k)_c1_vs_n1_worst_state"] = worst
+    for (lab, a, b) in (("n1x60_vs_n60", n1[end], n60), ("c60_vs_n60", c60, n60), ("c1x60_vs_n60", c1last, n60), ("c60_vs_c1x60", c60, c1last))
+        c = compare_checkpoints(a, b)
+        rep = field_report(a, b, reactant_model, m)
+        results["LOC_minute$(k)_$(lab)"] = rep
+        println("PHASE LOC minute $k $lab state_worst_rel=$(c.worst_state) Gⁿ_worst_rel=$(c.worst_tendency) iter $(a.iteration) vs $(b.iteration) time $(a.time) vs $(b.time)")
+        print_field_report("LOC minute $k $lab", rep)
+    end
+    save_ma30()
+end
 
 # Per-field parity detail: relative (to the reference max), absolute, reference max and location of the
 # largest difference, for every carried field and Gⁿ, plus the solar workspace.
@@ -482,6 +539,21 @@ function reloaded!(minute_list)
         println("PHASE P2 block $b (minute $k, block $j, reloaded) compiled vs native: lwp_rel=$rel_L rain_rel=$rel_R ", summary_line(c))
     end
     save_ma30()
+end
+if "LOC" in phases
+    B == 60 || error("LOC needs ATLANTIC_BLOCK=60")
+    pc1 = @elapsed cprimal1 = with_large_stack(
+        () -> Reactant.@compile compile_options = opts block_primal(
+            reactant_model, reactant_tendencies, reactant_controls, step_inputs(reactant_block_inputs, 1, 1), dt,
+        )
+    )
+    results["LOC_primal1_compile_s"] = pc1
+    note("compiled one-step primal (LOC)"; pc1)
+    for k in parse.(Int, split(get(ENV, "ATLANTIC_LOC_MINUTES", "2,30"), ","))
+        localize_minute!(cprimal1, k)
+    end
+    println("MA30_CHAIN_DONE (LOC)")
+    exit(0)
 end
 lockstep!(min(nb, parse(Int, get(ENV, "ATLANTIC_P2_STEPS", "120"))))
 ("P3" in phases || "SFX" in phases || p2_reloaded_only) && reloaded!(parse.(Int, split(get(ENV, "ATLANTIC_P2_MINUTES", join(unique([1, 2, minutes ÷ 3, (minutes + 1) ÷ 2, minutes - 1, minutes]), ",")), ",")))

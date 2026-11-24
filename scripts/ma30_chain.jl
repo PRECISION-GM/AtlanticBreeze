@@ -283,7 +283,7 @@ if "SFXD" in phases
     for (K, k0) in zip(Ks_d, k0s_d)
         z = zeros(number_of_controls)
         r0 = native_suffix_records(z, k0); r0b = native_suffix_records(z, k0)
-        zd = Dict("lwp_vs_baseline" => nestdiff(r0.lwp, baseline.lwp), "rain_vs_baseline" => nestdiff(r0.rain, baseline.rain),
+        zd = Dict{String,Any}("lwp_vs_baseline" => nestdiff(r0.lwp, baseline.lwp), "rain_vs_baseline" => nestdiff(r0.rain, baseline.rain),
             "repeat_lwp" => nestdiff(r0.lwp, r0b.lwp), "repeat_rain" => nestdiff(r0.rain, r0b.rain),
             "prefix_identical" => r0.lwp[1:k0] == baseline.lwp[1:k0])
         s = baseline.checkpoints[k0]

@@ -831,7 +831,27 @@ results["continuous_tolerance"] = continuous_tolerance
 results["parity_gate_passed"] = parity_passed
 save_ma30()
 println("PHASE GATE parity_passed=$parity_passed reloaded_tolerance=$parity_tolerance continuous_tolerance=$continuous_tolerance")
-(("P3" in phases || "SFX" in phases || "SFXD" in phases) && parity_passed) || (println("MA30_CHAIN_DONE (no reverse)"); exit())
+# Revised gate (ATLANTIC_P2_GATE=revised-continuous; Gregory, Nov29): the original verdict above is always computed,
+# saved and printed unchanged. The revised gate keeps every reloaded single-block check at the original tolerances
+# (the reverse pass starts each block VJP from a native entry state) and requires the continuous lockstep to be
+# finite with LWP/rain at the original continuous tolerance, but bounds the continuous STATE/tendency drift by
+# ATLANTIC_REVISED_CONTINUOUS_TOL (default 1e-6), covering the accepted one-cell ρnᶜˡ drift (~1.2e-7, H100).
+# Outputs produced under it are labelled gate=revised-continuous and are never validated full-window gradients.
+gate_mode = get(ENV, "ATLANTIC_P2_GATE", "original")
+gate_mode in ("original", "revised-continuous") || error("unknown ATLANTIC_P2_GATE=$gate_mode")
+revised_continuous_tolerance = parse(Float64, get(ENV, "ATLANTIC_REVISED_CONTINUOUS_TOL", "1e-6"))
+revised_passed = !isempty(reloaded_entries) && !isempty(continuous_entries) &&
+    all(e -> within(e, parity_tolerance, record_tolerance), reloaded_entries) &&
+    all(e -> within(e, revised_continuous_tolerance, continuous_tolerance), continuous_entries)
+results["gate_mode"] = gate_mode
+results["revised_continuous_tolerance"] = revised_continuous_tolerance
+results["revised_gate_passed"] = revised_passed
+results["continuous_state_worst_rel_max"] = maximum(e -> e["state_worst_rel"], continuous_entries; init = NaN)
+gate_open = gate_mode == "original" ? parity_passed : revised_passed
+results["reverse_gate_open"] = gate_open
+save_ma30()
+println("PHASE GATE mode=$gate_mode original_passed=$parity_passed revised_passed=$revised_passed revised_continuous_tolerance=$revised_continuous_tolerance continuous_state_worst_max=$(results["continuous_state_worst_rel_max"]) reverse_open=$gate_open")
+(("P3" in phases || "SFX" in phases || "SFXD" in phases) && gate_open) || (println("MA30_CHAIN_DONE (no reverse)"); exit())
 
 # ---- SFXD matched native/compiled suffix primal evidence and FD on both maps (before the VJP compile) ----
 function compiled_suffix_records(x, k0)
@@ -1123,6 +1143,10 @@ open(joinpath(output, "input_gradient.provenance.toml"), "w") do io
         "J_LWP" => J_baseline.J_LWP, "J_DWP" => J_baseline.J_DWP, "scales" => INPUT_SCALE, "units" => INPUT_UNITS,
         "scope" => results["scope"], "mask_definition" => results["mask_definition"],
         "component_finite_nonzero" => Dict("LWP" => all(isfinite, gL) && any(!iszero, gL), "DWP" => all(isfinite, gD) && any(!iszero, gD)),
+        "gate_mode" => gate_mode, "original_parity_gate_passed" => parity_passed, "revised_gate_passed" => revised_passed,
+        "revised_continuous_tolerance" => revised_continuous_tolerance, "continuous_tolerance" => continuous_tolerance,
+        "continuous_state_worst_rel_max" => results["continuous_state_worst_rel_max"],
+        "gpu" => try strip(read(`nvidia-smi --query-gpu=name --format=csv,noheader`, String)) catch; "unknown" end,
         "validated" => false))
 end
 serialize(joinpath(output, "input_gradient.jls"), (; dJ = g, dJ_LWP = gL, dJ_DWP = gD, fields = fields_in, z = zc, knot_times, units = INPUT_UNITS, scope = results["scope"]))

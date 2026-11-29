@@ -733,6 +733,19 @@ P2_FIELD_BLOCKS = parse(Int, get(ENV, "ATLANTIC_P2_FIELD_BLOCKS", "3"))
 P2_OFFSETS = parse.(Int, split(get(ENV, "ATLANTIC_P2_OFFSETS", "1,16"), ","))
 results["P2_field_blocks"] = P2_FIELD_BLOCKS
 results["P2_offsets"] = P2_OFFSETS
+# Cross-GPU diagnostic (diagnostic only; no gate effect): host snapshots of the compiled and native states, LWP and
+# rain records at the continuous blocks in ATLANTIC_P2_DUMP_BLOCKS and at every reloaded block when
+# ATLANTIC_P2_DUMP_RELOADED=true, written to <output>/p2dump/ with the GPU name, so matched A100/H100 runs can be
+# compared state by state (compiled-vs-compiled, native-vs-native, and each against the other).
+P2_DUMP_BLOCKS = Set(parse.(Int, filter(!isempty, split(get(ENV, "ATLANTIC_P2_DUMP_BLOCKS", ""), ","))))
+P2_DUMP_RELOADED = get(ENV, "ATLANTIC_P2_DUMP_RELOADED", "false") == "true"
+GPU_NAME = try strip(read(`nvidia-smi --query-gpu=name --format=csv,noheader`, String)) catch; "unknown" end
+results["P2_dump_blocks"] = sort(collect(P2_DUMP_BLOCKS)); results["P2_dump_reloaded"] = P2_DUMP_RELOADED; results["gpu"] = GPU_NAME
+function p2dump(kind, b, sr, sn, L, Ln, R, Rn; entry = nothing)
+    d = joinpath(output, "p2dump"); mkpath(d)
+    serialize(joinpath(d, "$(kind)_block$(b).jls"), (; kind, block = b, gpu = GPU_NAME, compiled = sr, native = sn,
+        L = Float64(L), Ln = Float64(Ln), R = Array(R), Rn = Array(Rn), entry))
+end
 # Continuous lockstep from the window IC: native and compiled chains advance block by block, each carrying its
 # own state (and Gⁿ), compared at every block end.
 function lockstep!(steps)
@@ -747,6 +760,7 @@ function lockstep!(steps)
         tb = @elapsed (L, R) = cprimal(reactant_model, reactant_tendencies, reactant_controls, reactant_block_inputs(b), dt)
         sr, sn = snapshot(reactant_model), snapshot(m)
         c = compare_checkpoints(sr, sn)
+        b in P2_DUMP_BLOCKS && p2dump("continuous", b, sr, sn, L, Ln, R, Rn)
         if b <= P2_FIELD_BLOCKS
             rep = field_report(sr, sn, reactant_model, m)
             results["P2_continuous_fields_block$(b)"] = rep
@@ -778,6 +792,7 @@ function reloaded!(minute_list)
         (L, R) = cprimal(reactant_model, reactant_tendencies, reactant_controls, reactant_block_inputs(b), dt)
         sr, sn = snapshot(reactant_model), snapshot(m)
         c = compare_checkpoints(sr, sn)
+        P2_DUMP_RELOADED && p2dump("reloaded", b, sr, sn, L, Ln, R, Rn; entry = s)
         rep = field_report(sr, sn, reactant_model, m)
         results["P2_fields_block$(b)"] = rep
         print_field_report("reloaded block $b", rep)

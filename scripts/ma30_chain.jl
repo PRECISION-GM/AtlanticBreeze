@@ -134,7 +134,7 @@ restart_check = get(ENV, "ATLANTIC_RESTART_CHECK", "false") == "true"
 # Diagnostic: run the reloaded single-block parity checks in a P2-only job (no reverse pass).
 p2_reloaded_only = get(ENV, "ATLANTIC_P2_RELOADED", "false") == "true"
 baseline_s = @elapsed baseline =
-    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || "SFX" in phases || "SFXN" in phases || "SFXD" in phases || "LOC" in phases || restart_check || p2_reloaded_only)
+    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || "STG" in phases || "SFX" in phases || "SFXN" in phases || "SFXD" in phases || "LOC" in phases || restart_check || p2_reloaded_only)
 frozen = reduce(hcat, baseline.base)                       # nx × nrec
 ncols = [count(>(0), frozen[:, n]) for n = 1:nrec]
 dwp_weights = zeros(nx, nz, nrec)   # per record: 1000 dz_k for k below the frozen base, / number of cloudy columns
@@ -823,7 +823,7 @@ if "LOC" in phases
     exit(0)
 end
 lockstep!(min(nb, parse(Int, get(ENV, "ATLANTIC_P2_STEPS", "120"))))
-("P3" in phases || "SFX" in phases || "SFXD" in phases || p2_reloaded_only) && reloaded!(parse.(Int, split(get(ENV, "ATLANTIC_P2_MINUTES", join(unique([1, 2, minutes ÷ 3, (minutes + 1) ÷ 2, minutes - 1, minutes]), ",")), ",")))
+("P3" in phases || "STG" in phases || "SFX" in phases || "SFXD" in phases || p2_reloaded_only) && reloaded!(parse.(Int, split(get(ENV, "ATLANTIC_P2_MINUTES", join(unique([1, 2, minutes ÷ 3, (minutes + 1) ÷ 2, minutes - 1, minutes]), ",")), ",")))
 
 # Gate. The reverse pass starts every block VJP from a native entry state, so the reloaded single-block
 # comparisons carry the parity tolerance (1e-8). The continuous lockstep measures how compiled/native
@@ -866,7 +866,7 @@ gate_open = gate_mode == "original" ? parity_passed : revised_passed
 results["reverse_gate_open"] = gate_open
 save_ma30()
 println("PHASE GATE mode=$gate_mode original_passed=$parity_passed revised_passed=$revised_passed revised_continuous_tolerance=$revised_continuous_tolerance continuous_state_worst_max=$(results["continuous_state_worst_rel_max"]) reverse_open=$gate_open")
-(("P3" in phases || "SFX" in phases || "SFXD" in phases) && gate_open) || (println("MA30_CHAIN_DONE (no reverse)"); exit())
+(("P3" in phases || "STG" in phases || "SFX" in phases || "SFXD" in phases) && gate_open) || (println("MA30_CHAIN_DONE (no reverse)"); exit())
 
 # ---- SFXD matched native/compiled suffix primal evidence and FD on both maps (before the VJP compile) ----
 function compiled_suffix_records(x, k0)
@@ -1072,6 +1072,7 @@ if "STG" in phases
     end
     stg["chain_minutes"] = mins; stg["chain_exec_s"] = [sum(em), sum(es)]
     results["STG"] = stg; save_ma30(); note("STG chained"; stg)
+    "P3" in phases || (println("MA30_CHAIN_DONE (STG)"); exit())
 end
 
 # ---- SFXD reverse (one bounded process, executable reused) and disagreement/onset criterion ----

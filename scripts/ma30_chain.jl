@@ -1052,6 +1052,25 @@ if "STG" in phases
         stg["exec_s_" * label] = t
     end
     M, S = out[:monolithic], out[:staged]
+    absdiff(a, b) = maximum(abs.(a .- b))
+    for (lab, X, R) in (("monolithic", out[:monolithic_repeat], M), ("staged", out[:staged_repeat], S))
+        stg["repeat_$(lab)"] = Dict("control_max_abs" => absdiff(X.g, R.g), "control_rel" => relerr(X.g, R.g),
+            "state_bitwise" => all(n -> X.state[n] == R.state[n], keys(R.state)),
+            "lambda_max_abs" => Dict(String(n) => absdiff(X.λ.state[n], R.λ.state[n]) for n in keys(R.λ.state)))
+    end
+    # carried-state cotangent differences with absolute sizes, denominators, location and the entry state there
+    entry_state = entries[per_record]
+    function lambda_detail(Sλ, Mλ)
+        d = Dict{String, Any}()
+        for n in keys(Mλ)
+            δ = abs.(Sλ[n] .- Mλ[n]); i = argmax(δ)
+            d[String(n)] = Dict("max_abs" => δ[i], "mono_max_abs" => maximum(abs, Mλ[n]), "staged_max_abs" => maximum(abs, Sλ[n]),
+                "argmax" => collect(Tuple(i)), "mono_at" => Mλ[n][i], "staged_at" => Sλ[n][i],
+                "cells_differing" => count(δ .> 0), "cells_rel_gt_1e-6" => count(δ .> 1e-6 .* maximum(abs, Mλ[n])))
+        end
+        return d
+    end
+    stg["lambda_detail_single_block"] = lambda_detail(S.λ.state, M.λ.state)
     stg["block"] = b
     stg["monolithic_repeat_bitwise"] = out[:monolithic_repeat].g == M.g
     stg["staged_repeat_bitwise"] = out[:staged_repeat].g == S.g
@@ -1071,6 +1090,30 @@ if "STG" in phases
         stg["chain_$(c)_lambda_rel"] = Dict(String(n) => relerr(hs.state[n], hm.state[n]) for n in keys(hm.state))
     end
     stg["chain_minutes"] = mins; stg["chain_exec_s"] = [sum(em), sum(es)]
+    for c in (:LWP, :DWP)
+        stg["lambda_detail_chain_$(c)"] = lambda_detail(host(λs[c]).state, host(λm[c]).state)
+    end
+    # Per-block one-step comparison along minute k1 (LWP): both VJPs from the same entry state and the same
+    # incoming λ (monolithic chain), so each block's own staged/monolithic difference is isolated from accumulation.
+    per_block = Dict{String, Any}()
+    let λc = λ0
+        for j = per_record:-1:1
+            bb = (k1 - 1) * per_record + j
+            gL, gD = block_seed(bb, :LWP)
+            r = Dict{Symbol, Any}()
+            for (lab, f) in ((:m, cvjp), (:s, staged_vjp))
+                load_compiled!(entries[j])
+                f(reactant_model, model_adjoint, reactant_tendencies, tendency_adjoint, reactant_controls,
+                    control_adjoint, reactant_block_inputs(bb, gL, gD), λc, dt)
+                r[lab] = (; g = Array(control_adjoint), λ = host(adjoint_of_carried()), λd = adjoint_of_carried())
+            end
+            per_block["b$(bb)"] = Dict("control_rel" => relerr(r[:s].g, r[:m].g),
+                "lambda_rel" => Dict(String(n) => relerr(r[:s].λ.state[n], r[:m].λ.state[n]) for n in keys(r[:m].λ.state)),
+                "lambda_max_abs" => Dict(String(n) => absdiff(r[:s].λ.state[n], r[:m].λ.state[n]) for n in keys(r[:m].λ.state)))
+            λc = r[:m].λd
+        end
+    end
+    stg["per_block_LWP"] = per_block
     results["STG"] = stg; save_ma30(); note("STG chained"; stg)
     "P3" in phases || (println("MA30_CHAIN_DONE (STG)"); exit())
 end

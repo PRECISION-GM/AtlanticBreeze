@@ -4,15 +4,17 @@
 # rematerialization floor of 320 GiB. The 23942 n8 buffer report (1.27 GiB, ≈ ×256 at 128²) showed the tape
 # spread over thousands of field-sized values. Here the step is split at the calls of Breeze's
 # SSPRungeKutta3 `time_step!` (src/TimeSteppers/ssp_runge_kutta_3.jl, same order and arguments) into
-# separately compiled pieces:
-#   E   block entry: set_inputs!, step-1 boundary values, enter_block!, the step-1 boundary values of the
-#       stepping loop (B = 1), maybe_prepare_first_time_step!
-#   S1a store_initial_state!, flux-bc and closure tendencies, substep α¹, pressure correction, tick c¹Δt
-#   S1b update_state!(compute_tendencies = true)
-#   S2a / S2b  the same with α², tick (c² − c¹)Δt
-#   S3a substep α³, pressure correction, corrected tick to tⁿ⁺¹, step_closure_prognostics!
-#   S3b update_state!, microphysics_model_update!, step_lagrangian_particles!, and the block objective
-#       (exactly block_seeded's seeded sum)
+# separately compiled pieces (23991, 7 pieces: largest 481 MiB at n8 vs 1.27 GiB monolithic; the pieces
+# containing update_state! dominated, so it is split further here):
+#   E0  set_inputs!, step-1 boundary values, initialize!, last_Δt (enter_block!, anelastic)
+#   U   update_state!(compute_tendencies = true) as Ua (moisture fix, densities, halos, auxiliaries,
+#       boundary conditions, radiation, forcings, advection state), Tm (momentum tendencies), Tt
+#       (thermodynamic and moisture tendencies), Ts1/Ts2 (scalar tendencies, two halves), Tr (microphysical
+#       and dynamics tendencies, tracer specific→density)
+#   Et  step-1 boundary values of the stepping loop (B = 1), maybe_prepare_first_time_step!
+#   S1a store_initial_state!, flux-bc and closure tendencies, substep α¹, pressure correction, tick c¹Δt; U
+#   S2a / S3a likewise (S3a: corrected tick to tⁿ⁺¹, step_closure_prognostics!); U after each
+#   S3t microphysics_model_update!, step_lagrangian_particles!, and the block objective (block_seeded's sum)
 # Forward: the piece-entry state (every device array and number reachable from the model) is snapshotted
 # on the host. Reverse: each piece's VJP runs from its restored entry state with the model shadow holding
 # the cotangent of the piece's output memory (Enzyme in-place semantics), leaving the cotangent of its
@@ -33,18 +35,92 @@ const BAM = Breeze.AtmosphereModels
 
 (B == 1 && !is_split(reactant_model)) || error("staged VJP is implemented for anelastic SSP RK3 at B = 1 only")
 
-function stg_E(m, G, x, inp, λ, Δt)
+# update_state! (Breeze src/AtmosphereModels/update_atmosphere_model_state.jl, callbacks empty) and its
+# compute_tendencies!, split into pieces. Defined inside Breeze.AtmosphereModels so that every name resolves
+# exactly as in Breeze's own methods; the bodies are Breeze's, in the same order.
+Core.eval(BAM, quote
+    function stg_us_aux!(model)
+        fix_negative_moisture!(model)
+        compute_total_density!(model)
+        tracer_density_to_specific!(model)
+        Oceananigans.Models.update_model_field_time_series!(model, model.clock)
+        fill_halo_regions!(prognostic_fields(model), boundary_condition_args(model)..., async=true)
+        compute_auxiliary_variables!(model)
+        update_boundary_conditions!(prognostic_fields(model), model)
+        update_radiation!(model.radiation, model)
+        compute_forcings!(model)
+        update_advection!(model.advection, model)
+        return nothing
+    end
+    stg_tend_mom!(model) = (compute_momentum_tendencies!(model, fields(model)); nothing)
+    function stg_tend_args(model)
+        model_fields = fields(model)
+        tendency_args(advecting_velocities) = (model.dynamics, model.formulation, model.thermodynamic_constants,
+            specific_prognostic_moisture(model), advecting_velocities, model.microphysics, model.microphysical_fields,
+            model.closure, model.closure_fields, model.clock, model_fields)
+        advecting_velocities = transport_velocities(model)
+        return tendency_args, advecting_velocities, tendency_args(advecting_velocities)
+    end
+    function stg_tend_thermo_moist!(model)
+        grid = model.grid; arch = grid.architecture
+        tendency_args, advecting_velocities, common_args = stg_tend_args(model)
+        compute_thermodynamic_tendency!(model, tendency_args(thermodynamic_transport_velocities(model)),
+                                        advecting_velocities.w)
+        moist_name = moisture_prognostic_name(model.microphysics)
+        ρq_args = (specific_prognostic_moisture(model), Val(2), Val(moist_name), model.forcing[moist_name],
+            model.advection[moist_name], common_args...)
+        Gρqᵛᵉ = getproperty(model.timestepper.Gⁿ, moist_name)
+        launch!(arch, grid, :xyz, compute_scalar_tendency!, Gρqᵛᵉ, grid, ρq_args)
+        return nothing
+    end
+    stg_scalars(model) = merge(NamedTuple(name => model.microphysical_fields[specific_field_name(name)]
+        for name in prognostic_field_names(model.microphysics)), model.tracers)
+    function stg_tend_scalars!(model, ::Val{lo}, ::Val{hi}) where {lo, hi}
+        grid = model.grid; arch = grid.architecture
+        _, _, common_args = stg_tend_args(model)
+        scalars = stg_scalars(model)
+        for (i, name) in enumerate(keys(scalars))
+            lo <= i <= hi || continue
+            ρc = scalars[name]
+            scalar_args = (ρc, Val(i + 2), Val(name), model.forcing[name], model.advection[name], common_args...)
+            Gρc = getproperty(model.timestepper.Gⁿ, name)
+            launch!(arch, grid, :xyz, compute_scalar_tendency!, Gρc, grid, scalar_args)
+        end
+        return nothing
+    end
+    function stg_tend_rest!(model)
+        compute_microphysical_tendencies!(model)
+        compute_dynamics_tendency!(model)
+        tracer_specific_to_density!(model)
+        return nothing
+    end
+end)
+const STG_NSCALARS = length(BAM.stg_scalars(reactant_model))
+const STG_HALF = cld(STG_NSCALARS, 2)
+results["STG_nscalars"] = STG_NSCALARS
+
+function stg_E0(m, G, x, inp, λ, Δt)
     set_inputs!(m, x, inp.ci)
     first = ifelse.(inp.stepidx .== 1, 1.0, 0.0)
     parent(surface_temperature(m)) .= sum(inp.sst .* first)
     cos_zenith_array(m) .= sum(inp.cosz .* first)
-    enter_block!(m, Δt)
+    initialize!(m)                      # enter_block! (anelastic), then its update_state! as the U pieces
+    m.clock.last_Δt = Δt
+    return 0.0
+end
+function stg_Et(m, G, x, inp, λ, Δt)
     sel = ifelse.(inp.stepidx .== 1, 1.0, 0.0)
     parent(surface_temperature(m)) .= sum(inp.sst .* sel)
     cos_zenith_array(m) .= sum(inp.cosz .* sel)
     maybe_prepare_first_time_step!(m, Δt, [])
     return 0.0
 end
+stg_Ua(m, G, x, inp, λ, Δt) = (BAM.stg_us_aux!(m); 0.0)
+stg_Tm(m, G, x, inp, λ, Δt) = (BAM.stg_tend_mom!(m); 0.0)
+stg_Tt(m, G, x, inp, λ, Δt) = (BAM.stg_tend_thermo_moist!(m); 0.0)
+stg_Ts1(m, G, x, inp, λ, Δt) = (BAM.stg_tend_scalars!(m, Val(1), Val(STG_HALF)); 0.0)
+stg_Ts2(m, G, x, inp, λ, Δt) = (BAM.stg_tend_scalars!(m, Val(STG_HALF + 1), Val(STG_NSCALARS)); 0.0)
+stg_Tr(m, G, x, inp, λ, Δt) = (BAM.stg_tend_rest!(m); 0.0)
 function stg_stage_a!(m, Δt, α, s, inp)
     s == 1 && BTS.store_initial_state!(m)
     compute_flux_bc_tendencies!(m)
@@ -77,10 +153,7 @@ function stg_S3a(m, G, x, inp, λ, Δt)
     step_closure_prognostics!(m.closure_fields, m.closure, m, Δt)
     return 0.0
 end
-stg_S1b(m, G, x, inp, λ, Δt) = (update_state!(m, []; compute_tendencies = true); 0.0)
-const stg_S2b = stg_S1b
-function stg_S3b(m, G, x, inp, λ, Δt)
-    update_state!(m, []; compute_tendencies = true)
+function stg_S3t(m, G, x, inp, λ, Δt)
     BAM.microphysics_model_update!(m.microphysics, m)
     step_lagrangian_particles!(m, Δt)
     s = sum(inp.gL) * lwp_of(m, inp.lwp_weights)
@@ -90,13 +163,19 @@ function stg_S3b(m, G, x, inp, λ, Δt)
     end
     return s
 end
-# (name, function, clock stage at piece entry: Breeze ticks stage 1→2→3 and the final tick resets it to 1)
-const STG_PIECES = ((:E, stg_E, 1), (:S1a, stg_S1a, 1), (:S1b, stg_S1b, 2), (:S2a, stg_S2a, 2),
-    (:S2b, stg_S2b, 3), (:S3a, stg_S3a, 3), (:S3b, stg_S3b, 1))
+# (piece name, function, clock stage at piece entry: Breeze ticks 1→2→3, the final tick resets to 1).
+# update_state! = Ua, Tm, Tt, Ts1, Ts2, Tr. A (function, stage) pair is compiled once and reused.
+stg_U(stage) = ((:Ua, stg_Ua, stage), (:Tm, stg_Tm, stage), (:Tt, stg_Tt, stage), (:Ts1, stg_Ts1, stage),
+    (:Ts2, stg_Ts2, stage), (:Tr, stg_Tr, stage))
+const STG_PIECES = ((:E0, stg_E0, 1), stg_U(1)..., (:Et, stg_Et, 1),
+    (:S1a, stg_S1a, 1), stg_U(2)..., (:S2a, stg_S2a, 2), stg_U(3)..., (:S3a, stg_S3a, 3), stg_U(1)...,
+    (:S3t, stg_S3t, 1))
+const STG_LAST = :S3t
+stg_key(name, stage) = Symbol(name, :_, stage)
 
-for (name, f, _) in STG_PIECES
+for (name, f, _) in unique(p -> p[1], STG_PIECES)
     w = Symbol(:vjp_stg_, name, :!)
-    zero_first = name === :S3b
+    zero_first = name === STG_LAST
     @eval function $w(m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt)
         if $zero_first
             Enzyme.remake_zero!(model_adjoint)
@@ -158,16 +237,16 @@ stg_inputs(b, gL = 0.0, gD = zeros(nx, nz)) = merge(reactant_block_inputs(b, gL,
 stg_compiled = Dict{Symbol, Any}()
 stg_compile_s = Dict{String, Any}()
 let s0 = stg_snap()
-    for (name, f, stage) in STG_PIECES
+    for (name, f, stage) in unique(p -> stg_key(p[1], p[3]), STG_PIECES)
         w = getfield(Main, Symbol(:vjp_stg_, name, :!))
         stg_restore!(s0)
         reactant_model.clock.stage = stage
-        t = @elapsed stg_compiled[name] = with_large_stack(
+        t = @elapsed stg_compiled[stg_key(name, stage)] = with_large_stack(
             () -> Reactant.@compile compile_options = opts w(
                 reactant_model, model_adjoint, reactant_tendencies, tendency_adjoint, reactant_controls,
                 control_adjoint, stg_inputs(1, 1.0, aD[1]), λ0, dt))
-        stg_compile_s[String(name)] = t
-        note("compiled staged piece VJP"; name, t)
+        stg_compile_s[String(stg_key(name, stage))] = t
+        note("compiled staged piece VJP"; name, stage, t)
         results["STG_compile_s"] = stg_compile_s
         save_ma30()
     end
@@ -186,15 +265,15 @@ function staged_vjp(m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt)
         name === :S1a && (tn = Float64(Reactant.to_number(m.clock.time)); inp = merge(inp, (; tn = on_r([tn]))))
         k == length(STG_PIECES) && break
         m.clock.stage = stage
-        stg_compiled[name](m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt)
+        stg_compiled[stg_key(name, stage)](m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt)
     end
     for k = length(STG_PIECES):-1:1
         name, _, stage = STG_PIECES[k]
         stg_restore!(snaps[k])
         m.clock.stage = stage
-        stg_compiled[name](m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt)
+        stg_compiled[stg_key(name, stage)](m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt)
         if k == length(STG_PIECES)
-            global stg_final = stg_snap()   # block output state (S3b's primal result)
+            global stg_final = stg_snap()   # block output state (S3t's primal result)
         end
     end
     stg_restore!(stg_final)   # leave the model at the block output, as the monolithic thunk does

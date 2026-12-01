@@ -1010,15 +1010,69 @@ results["P3_dry_run_s"] = dry
 save_ma30()
 note("reverse dry run passed"; dry)
 
-vc = @elapsed cvjp = with_large_stack(
-    () -> Reactant.@compile compile_options = opts vjp!(
-        reactant_model, model_adjoint, reactant_tendencies, tendency_adjoint, reactant_controls, control_adjoint,
-        reactant_block_inputs(1, 1.0, aD[1]), λ0, dt,
+# ATLANTIC_VJP = monolithic (default) | staged (block_chain_staged.jl: host-checkpointed piece VJPs, B = 1 anelastic).
+VJP_MODE = get(ENV, "ATLANTIC_VJP", "monolithic")
+results["vjp_mode"] = VJP_MODE
+if VJP_MODE == "monolithic"
+    vc = @elapsed cvjp = with_large_stack(
+        () -> Reactant.@compile compile_options = opts vjp!(
+            reactant_model, model_adjoint, reactant_tendencies, tendency_adjoint, reactant_controls, control_adjoint,
+            reactant_block_inputs(1, 1.0, aD[1]), λ0, dt,
+        )
     )
-)
-results["vjp_compile_s"] = vc
-save_ma30()
-note("compiled block VJP"; vc)
+    results["vjp_compile_s"] = vc
+    save_ma30()
+    note("compiled block VJP"; vc)
+end
+if VJP_MODE == "staged" || "STG" in phases
+    include("block_chain_staged.jl")
+    VJP_MODE == "staged" && (cvjp = staged_vjp)
+end
+
+# ---- STG: staged versus monolithic block VJP (requires ATLANTIC_VJP=monolithic) ----
+# One block: primal output (all carried fields) and one VJP (control cotangent, carried-state cotangent);
+# then the chained reverse over the minutes in ATLANTIC_STG_MINUTES for LWP and DWP. Diagnostic: numbers
+# are recorded, no gate is applied and nothing here validates a gradient.
+if "STG" in phases
+    VJP_MODE == "monolithic" || error("STG compares against the monolithic VJP")
+    relerr(a, b) = maximum(abs.(a .- b)) / max(maximum(abs, b), floatmin())
+    stg = Dict{String, Any}()
+    k1 = parse(Int, first(split(get(ENV, "ATLANTIC_STG_MINUTES", "1"), ",")))
+    entries, _ = minute_entries(k1)
+    b = (k1 - 1) * per_record + per_record
+    gL, gD = block_seed(b, :DWP)
+    λr = (; state = NamedTuple{keys(λ0.state)}(Tuple(on_r(randn(MersenneTwister(7), size(a)...) ./ length(a)) for a in values(λ0.state))), G = λ0.G)
+    out = Dict{Symbol, Any}()
+    for (label, f) in (("monolithic", cvjp), ("staged", staged_vjp), ("monolithic_repeat", cvjp), ("staged_repeat", staged_vjp))
+        load_compiled!(entries[per_record])
+        t = @elapsed (f(reactant_model, model_adjoint, reactant_tendencies, tendency_adjoint, reactant_controls,
+            control_adjoint, reactant_block_inputs(b, gL, gD), λr, dt); g = Array(control_adjoint))
+        out[Symbol(label)] = (; g, λ = host(adjoint_of_carried()),
+            state = Dict(n => Array(interior(f)) for (n, f) in pairs(carried(reactant_model))), t)
+        stg["exec_s_" * label] = t
+    end
+    M, S = out[:monolithic], out[:staged]
+    stg["block"] = b
+    stg["monolithic_repeat_bitwise"] = out[:monolithic_repeat].g == M.g
+    stg["staged_repeat_bitwise"] = out[:staged_repeat].g == S.g
+    stg["primal_state_rel"] = Dict(String(n) => relerr(S.state[n], M.state[n]) for n in keys(M.state))
+    stg["primal_state_bitwise"] = all(n -> S.state[n] == M.state[n], keys(M.state))
+    stg["control_cotangent_rel"] = relerr(S.g, M.g)
+    stg["control_cotangent_norms"] = [sqrt(sum(abs2, M.g)), sqrt(sum(abs2, S.g))]
+    stg["state_cotangent_rel"] = Dict(String(n) => relerr(S.λ.state[n], M.λ.state[n]) for n in keys(M.λ.state))
+    results["STG"] = stg; save_ma30(); note("STG single block"; stg)
+    mins = parse.(Int, split(get(ENV, "ATLANTIC_STG_MINUTES", "1"), ","))
+    gm, λm, em = reverse_sweeps(cvjp, mins, (:LWP, :DWP))
+    gs, λs, es = reverse_sweeps(staged_vjp, mins, (:LWP, :DWP))
+    for c in (:LWP, :DWP)
+        stg["chain_$(c)_gradient_rel"] = relerr(gs[c], gm[c])
+        stg["chain_$(c)_gradient_norms"] = [sqrt(sum(abs2, gm[c])), sqrt(sum(abs2, gs[c]))]
+        hm, hs = host(λm[c]), host(λs[c])
+        stg["chain_$(c)_lambda_rel"] = Dict(String(n) => relerr(hs.state[n], hm.state[n]) for n in keys(hm.state))
+    end
+    stg["chain_minutes"] = mins; stg["chain_exec_s"] = [sum(em), sum(es)]
+    results["STG"] = stg; save_ma30(); note("STG chained"; stg)
+end
 
 # ---- SFXD reverse (one bounded process, executable reused) and disagreement/onset criterion ----
 # Criterion (diagnoses disagreement and its onset K; not uniquely an AD defect): for component c, field f,

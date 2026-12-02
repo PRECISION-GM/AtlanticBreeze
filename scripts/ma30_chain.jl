@@ -1027,6 +1027,9 @@ end
 if VJP_MODE == "staged" || "STG" in phases
     include("block_chain_staged.jl")
     VJP_MODE == "staged" && (cvjp = staged_vjp)
+    results["device_memory_after_staged_compile"] = Dict(String(n) => getfield(Reactant.XLA.allocatorstats(), n)
+        for n in fieldnames(typeof(Reactant.XLA.allocatorstats())) if getfield(Reactant.XLA.allocatorstats(), n) isa Number)
+    save_ma30()
 end
 
 # ---- STG: staged versus monolithic block VJP (requires ATLANTIC_VJP=monolithic) ----
@@ -1281,6 +1284,20 @@ results["P3_reseed_adjoint_rel"] = relative_tree(sum_tree(host(λ_last[:LWP]), h
 results["P3_last_minute_s"] = last_s
 save_ma30()
 println("PHASE P3 last minute: reseed gradient rel=$(results["P3_reseed_gradient_rel"]) adjoint rel=$(results["P3_reseed_adjoint_rel"]) repeat bitwise=$(results["P3_repeat_block_bitwise"])")
+# Device allocator statistics (Reactant/PJRT BFC allocator: live and peak bytes over the whole process so far,
+# i.e. including every executed staged piece and the resident model, shadow and inputs).
+function device_memory_stats()
+    st = Reactant.XLA.allocatorstats()
+    return Dict(String(n) => getfield(st, n) for n in fieldnames(typeof(st)) if getfield(st, n) isa Number)
+end
+results["P3_device_memory_after_last_minute"] = device_memory_stats()
+results["P3_last_minute_exec_s"] = exec_last
+save_ma30()
+note("device memory after last minute"; results["P3_device_memory_after_last_minute"])
+if get(ENV, "ATLANTIC_P3_LAST_ONLY", "false") == "true"
+    println("MA30_CHAIN_DONE (P3 last minute only: bounded execution check, no full-window gradient)")
+    exit()
+end
 rest_s = @elapsed g_rest, _, exec_rest = reverse_sweeps(
     cvjp, (minutes-1):-1:1, (:LWP, :DWP);
     λ_start = Dict(:LWP => λ_last[:LWP], :DWP => λ_last[:DWP]),

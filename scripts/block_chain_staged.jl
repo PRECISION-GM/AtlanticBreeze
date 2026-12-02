@@ -8,7 +8,8 @@
 # containing update_state! dominated, so it is split further here):
 #   E0  set_inputs!, step-1 boundary values, initialize!, last_Δt (enter_block!, anelastic)
 #   U   update_state!(compute_tendencies = true) as Ua (moisture fix, densities, halos, auxiliaries,
-#       boundary conditions, radiation, forcings, advection state), Tm (momentum tendencies), Tt
+#       boundary conditions), Ur (radiation; 24179: Ua at stage 2, with the radiation update, was the largest
+#       piece, 276 MiB vs 170 MiB at stages 1/3), Uf (forcings, advection state), Tm (momentum tendencies), Tt
 #       (thermodynamic and moisture tendencies), Ts1/Ts2 (scalar tendencies, two halves), Tr (microphysical
 #       and dynamics tendencies, tracer specific→density)
 #   Et  step-1 boundary values of the stepping loop (B = 1), maybe_prepare_first_time_step!
@@ -47,7 +48,10 @@ Core.eval(BAM, quote
         fill_halo_regions!(prognostic_fields(model), boundary_condition_args(model)..., async=true)
         compute_auxiliary_variables!(model)
         update_boundary_conditions!(prognostic_fields(model), model)
-        update_radiation!(model.radiation, model)
+        return nothing
+    end
+    stg_us_rad!(model) = (update_radiation!(model.radiation, model); nothing)
+    function stg_us_forc!(model)
         compute_forcings!(model)
         update_advection!(model.advection, model)
         return nothing
@@ -116,6 +120,8 @@ function stg_Et(m, G, x, inp, λ, Δt)
     return 0.0
 end
 stg_Ua(m, G, x, inp, λ, Δt) = (BAM.stg_us_aux!(m); 0.0)
+stg_Ur(m, G, x, inp, λ, Δt) = (BAM.stg_us_rad!(m); 0.0)
+stg_Uf(m, G, x, inp, λ, Δt) = (BAM.stg_us_forc!(m); 0.0)
 stg_Tm(m, G, x, inp, λ, Δt) = (BAM.stg_tend_mom!(m); 0.0)
 stg_Tt(m, G, x, inp, λ, Δt) = (BAM.stg_tend_thermo_moist!(m); 0.0)
 stg_Ts1(m, G, x, inp, λ, Δt) = (BAM.stg_tend_scalars!(m, Val(1), Val(STG_HALF)); 0.0)
@@ -165,7 +171,7 @@ function stg_S3t(m, G, x, inp, λ, Δt)
 end
 # (piece name, function, clock stage at piece entry: Breeze ticks 1→2→3, the final tick resets to 1).
 # update_state! = Ua, Tm, Tt, Ts1, Ts2, Tr. A (function, stage) pair is compiled once and reused.
-stg_U(stage) = ((:Ua, stg_Ua, stage), (:Tm, stg_Tm, stage), (:Tt, stg_Tt, stage), (:Ts1, stg_Ts1, stage),
+stg_U(stage) = ((:Ua, stg_Ua, stage), (:Ur, stg_Ur, stage), (:Uf, stg_Uf, stage), (:Tm, stg_Tm, stage), (:Tt, stg_Tt, stage), (:Ts1, stg_Ts1, stage),
     (:Ts2, stg_Ts2, stage), (:Tr, stg_Tr, stage))
 const STG_PIECES = ((:E0, stg_E0, 1), stg_U(1)..., (:Et, stg_Et, 1),
     (:S1a, stg_S1a, 1), stg_U(2)..., (:S2a, stg_S2a, 2), stg_U(3)..., (:S3a, stg_S3a, 3), stg_U(1)...,
@@ -251,6 +257,11 @@ let s0 = stg_snap()
         save_ma30()
     end
     stg_restore!(s0)
+end
+
+if "STGMEM" in phases
+    println("MA30_CHAIN_DONE (STGMEM: staged piece VJPs compiled; memory in the XLA dump)")
+    exit()
 end
 
 # Same call signature as the compiled monolithic thunk, so reverse_sweeps can use it unchanged.

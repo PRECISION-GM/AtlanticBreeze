@@ -1114,6 +1114,44 @@ if "STG" in phases
         end
     end
     stg["per_block_LWP"] = per_block
+    # Native finite-difference arbiter for the one-block carried-state cotangent (last block of minute k1, LWP
+    # seed only, zero incoming λ): central differences of gL·LWP from the native block primal along random
+    # directions v restricted to one field's interior, against <λ, v> from each VJP. Directions cover every cell.
+    let j = per_record, bb = (k1 - 1) * per_record + per_record
+        gL, gD = block_seed(bb, :LWP)
+        r = Dict{Symbol, Any}()
+        for (lab, f) in ((:m, cvjp), (:s, staged_vjp))
+            load_compiled!(entries[j])
+            f(reactant_model, model_adjoint, reactant_tendencies, tendency_adjoint, reactant_controls,
+                control_adjoint, reactant_block_inputs(bb, gL, gD), λ0, dt)
+            r[lab] = host(adjoint_of_carried()).state
+        end
+        nm = native_model; xd = on_n(x0); s = entries[j]
+        function Jn(n, v, ε)
+            load!(nm, s, put_native!)
+            fld = carried(nm)[n]
+            interior(fld) .+= on_architecture(GPU(), ε .* v)
+            L, _ = block_primal(nm, checkpoint_tendencies(s, nm), xd, native_block_inputs(bb, gL, gD), dt)
+            return gL * Float64(L)
+        end
+        fd = Dict{String, Any}()
+        rngv = MersenneTwister(11)
+        for n in Symbol.(split(get(ENV, "ATLANTIC_STG_FD_FIELDS", "ρqᶜˡ,ρqʳ,ρqⁱ,ρqʷⁱ,ρnᵃ,ρu"), ","))
+            haskey(r[:m], n) || continue
+            ref = Array(interior(carried(nm)[n])); sc = max(maximum(abs, ref), floatmin())
+            for d = 1:2
+                v = randn(rngv, size(r[:m][n])...) .* sc
+                v ./= maximum(abs, v) / sc
+                e = Dict{String, Any}("ad_monolithic" => sum(r[:m][n] .* v), "ad_staged" => sum(r[:s][n] .* v))
+                for ε in (1e-3, 1e-4, 1e-5, 1e-6)
+                    e["fd_$(ε)"] = (Jn(n, v, ε) - Jn(n, v, -ε)) / (2ε)
+                end
+                fd["$(n)_dir$(d)"] = e
+                note("STG FD"; n, d, e)
+            end
+        end
+        stg["fd_one_block_LWP"] = fd
+    end
     results["STG"] = stg; save_ma30(); note("STG chained"; stg)
     "P3" in phases || (println("MA30_CHAIN_DONE (STG)"); exit())
 end

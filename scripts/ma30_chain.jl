@@ -1126,28 +1126,53 @@ if "STG" in phases
                 control_adjoint, reactant_block_inputs(bb, gL, gD), λ0, dt)
             r[lab] = host(adjoint_of_carried()).state
         end
-        nm = native_model; xd = on_n(x0); s = entries[j]
-        function Jn(n, v, ε)
-            load!(nm, s, put_native!)
-            fld = carried(nm)[n]
-            interior(fld) .+= on_architecture(GPU(), ε .* v)
-            L, _ = block_primal(nm, checkpoint_tendencies(s, nm), xd, native_block_inputs(bb, gL, gD), dt)
-            return gL * Float64(L)
+        # Perturbations are applied to the entry snapshot's interior (parent array, halos unchanged), so the
+        # native and the compiled primal start from bitwise the same perturbed state and refresh halos/caches
+        # through the same entry sequence. Directions (978f209's additive field-max directions crossed zero in
+        # clear cells; 24106: cloud FD −1.55e-6 vs AD −4.7e-6/−5.0e-6, momentum agreed):
+        #   mult: v = r ⊙ field, r ~ U(−1, 1): sign-preserving, zeros stay zero (admissible for |ε| < 1)
+        #   cell: unit perturbation (scaled by the local value) at the cell of largest |λ_s − λ_m| and at the
+        #         cell of largest |λ_m|
+        nm = native_model; xd = on_n(x0); s0 = entries[j]
+        function perturbed(n, v, ε)
+            st = Dict(k => copy(a) for (k, a) in s0.state)
+            P = st[n]; N = size(v); o = (size(P) .- N) .÷ 2
+            I = map((oi, ni) -> (oi + 1):(oi + ni), o, N)
+            P[I...] .+= ε .* v
+            return (; s0..., state = st), minimum(P[I...]), count(P[I...] .< 0)
+        end
+        function Jboth(n, v, ε)
+            sp, mn, neg = perturbed(n, v, ε)
+            load!(nm, sp, put_native!)
+            Ln, _ = block_primal(nm, checkpoint_tendencies(sp, nm), xd, native_block_inputs(bb, gL, gD), dt)
+            load_compiled!(sp)
+            Lc, _ = cprimal(reactant_model, reactant_tendencies, reactant_controls, reactant_block_inputs(bb, gL, gD), dt)
+            return gL * Float64(Ln), gL * Float64(Lc), mn, neg
         end
         fd = Dict{String, Any}()
         rngv = MersenneTwister(11)
-        for n in Symbol.(split(get(ENV, "ATLANTIC_STG_FD_FIELDS", "ρqᶜˡ,ρqʳ,ρqⁱ,ρqʷⁱ,ρnᵃ,ρu"), ","))
+        for n in Symbol.(split(get(ENV, "ATLANTIC_STG_FD_FIELDS", "ρqᶜˡ,ρqʳ,ρnᶜˡ,ρnᵃ,ρqᵛ,ρθ,ρu"), ","))
             haskey(r[:m], n) || continue
-            ref = Array(interior(carried(nm)[n])); sc = max(maximum(abs, ref), floatmin())
-            for d = 1:2
-                v = randn(rngv, size(r[:m][n])...) .* sc
-                v ./= maximum(abs, v) / sc
-                e = Dict{String, Any}("ad_monolithic" => sum(r[:m][n] .* v), "ad_staged" => sum(r[:s][n] .* v))
-                for ε in (1e-3, 1e-4, 1e-5, 1e-6)
-                    e["fd_$(ε)"] = (Jn(n, v, ε) - Jn(n, v, -ε)) / (2ε)
+            o = (size(s0.state[n]) .- size(r[:m][n])) .÷ 2
+            fieldv = s0.state[n][map((oi, ni) -> (oi + 1):(oi + ni), o, size(r[:m][n]))...]
+            dirs = Dict{String, Array{Float64}}()
+            dirs["mult"] = (2 .* rand(rngv, size(fieldv)...) .- 1) .* fieldv
+            for (lab, w) in (("cell_maxdiff", abs.(r[:s][n] .- r[:m][n])), ("cell_maxlambda", abs.(r[:m][n])))
+                i = argmax(w); v = zeros(size(fieldv)); v[i] = abs(fieldv[i]) > 0 ? abs(fieldv[i]) : 1.0
+                dirs[lab] = v
+                fd["$(n)_$(lab)_cell"] = collect(Tuple(i))
+            end
+            for (lab, v) in dirs
+                e = Dict{String, Any}("ad_monolithic" => sum(r[:m][n] .* v), "ad_staged" => sum(r[:s][n] .* v),
+                    "field_min" => minimum(fieldv), "field_zero_cells" => count(fieldv .== 0))
+                for ε in (1e-2, 1e-3, 1e-4, 1e-5, 1e-6)
+                    pn, pc, mnp, negp = Jboth(n, v, ε); mn_, nc, mnm, negm = Jboth(n, v, -ε)
+                    e["fd_native_$(ε)"] = (pn - mn_) / (2ε)
+                    e["fd_compiled_$(ε)"] = (pc - nc) / (2ε)
+                    e["min_perturbed_$(ε)"] = min(mnp, mnm); e["negative_cells_$(ε)"] = negp + negm
                 end
-                fd["$(n)_dir$(d)"] = e
-                note("STG FD"; n, d, e)
+                fd["$(n)_$(lab)"] = e
+                note("STG FD"; n, lab, e)
             end
         end
         stg["fd_one_block_LWP"] = fd

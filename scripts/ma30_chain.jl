@@ -1293,7 +1293,7 @@ end
 results["P3_device_memory_after_last_minute"] = device_memory_stats()
 results["P3_last_minute_exec_s"] = exec_last
 save_ma30()
-note("device memory after last minute"; results["P3_device_memory_after_last_minute"])
+note("device memory after last minute"; mem = results["P3_device_memory_after_last_minute"])
 if get(ENV, "ATLANTIC_P3_LAST_ONLY", "false") == "true"
     println("MA30_CHAIN_DONE (P3 last minute only: bounded execution check, no full-window gradient)")
     exit()

@@ -134,7 +134,7 @@ restart_check = get(ENV, "ATLANTIC_RESTART_CHECK", "false") == "true"
 # Diagnostic: run the reloaded single-block parity checks in a P2-only job (no reverse pass).
 p2_reloaded_only = get(ENV, "ATLANTIC_P2_RELOADED", "false") == "true"
 baseline_s = @elapsed baseline =
-    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || "STG" in phases || "STGMEM" in phases || "SFX" in phases || "SFXN" in phases || "SFXD" in phases || "LOC" in phases || restart_check || p2_reloaded_only)
+    native_records(zeros(number_of_controls); bases = true, checkpoints = "P3" in phases || "STG" in phases || "STGMEM" in phases || "STGOPT" in phases || "SFX" in phases || "SFXN" in phases || "SFXD" in phases || "LOC" in phases || restart_check || p2_reloaded_only)
 frozen = reduce(hcat, baseline.base)                       # nx × nrec
 ncols = [count(>(0), frozen[:, n]) for n = 1:nrec]
 dwp_weights = zeros(nx, nz, nrec)   # per record: 1000 dz_k for k below the frozen base, / number of cloudy columns
@@ -588,7 +588,9 @@ let passes = Reactant.Compiler.optimization_passes(opts)
     results["excluded_passes"] = opts.excluded_passes
 end
 results["reactant_build_s"] = build
+LAST_LOADED = Ref{Any}(nothing)   # entry snapshot last loaded into the compiled model (staged forward reuse)
 load_compiled!(s) = (
+    LAST_LOADED[] = s;
     load!(reactant_model, s, put_r!);
     is_split(reactant_model) && foreach(n -> put_r!(reactant_tendencies[n], s.G[n]), keys(reactant_tendencies))
 )
@@ -823,7 +825,7 @@ if "LOC" in phases
     exit(0)
 end
 lockstep!(min(nb, parse(Int, get(ENV, "ATLANTIC_P2_STEPS", "120"))))
-("P3" in phases || "STG" in phases || "STGMEM" in phases || "SFX" in phases || "SFXD" in phases || p2_reloaded_only) && reloaded!(parse.(Int, split(get(ENV, "ATLANTIC_P2_MINUTES", join(unique([1, 2, minutes ÷ 3, (minutes + 1) ÷ 2, minutes - 1, minutes]), ",")), ",")))
+("P3" in phases || "STG" in phases || "STGMEM" in phases || "STGOPT" in phases || "SFX" in phases || "SFXD" in phases || p2_reloaded_only) && reloaded!(parse.(Int, split(get(ENV, "ATLANTIC_P2_MINUTES", join(unique([1, 2, minutes ÷ 3, (minutes + 1) ÷ 2, minutes - 1, minutes]), ",")), ",")))
 
 # Gate. The reverse pass starts every block VJP from a native entry state, so the reloaded single-block
 # comparisons carry the parity tolerance (1e-8). The continuous lockstep measures how compiled/native
@@ -866,7 +868,7 @@ gate_open = gate_mode == "original" ? parity_passed : revised_passed
 results["reverse_gate_open"] = gate_open
 save_ma30()
 println("PHASE GATE mode=$gate_mode original_passed=$parity_passed revised_passed=$revised_passed revised_continuous_tolerance=$revised_continuous_tolerance continuous_state_worst_max=$(results["continuous_state_worst_rel_max"]) reverse_open=$gate_open")
-(("P3" in phases || "STG" in phases || "STGMEM" in phases || "SFX" in phases || "SFXD" in phases) && gate_open) || (println("MA30_CHAIN_DONE (no reverse)"); exit())
+(("P3" in phases || "STG" in phases || "STGMEM" in phases || "STGOPT" in phases || "SFX" in phases || "SFXD" in phases) && gate_open) || (println("MA30_CHAIN_DONE (no reverse)"); exit())
 
 # ---- SFXD matched native/compiled suffix primal evidence and FD on both maps (before the VJP compile) ----
 function compiled_suffix_records(x, k0)
@@ -1026,7 +1028,8 @@ if VJP_MODE == "monolithic"
 end
 if VJP_MODE == "staged" || "STG" in phases
     include("block_chain_staged.jl")
-    VJP_MODE == "staged" && (cvjp = staged_vjp)
+    VJP_MODE == "staged" && (cvjp = get(ENV, "ATLANTIC_STG_FAST", "false") == "true" ? staged_vjp_fast : staged_vjp)
+    results["staged_fast"] = cvjp === staged_vjp_fast
     results["device_memory_after_staged_compile"] = Dict(String(n) => getfield(Reactant.XLA.allocatorstats(), n)
         for n in fieldnames(typeof(Reactant.XLA.allocatorstats())) if getfield(Reactant.XLA.allocatorstats(), n) isa Number)
     save_ma30()
@@ -1036,6 +1039,41 @@ end
 # One block: primal output (all carried fields) and one VJP (control cotangent, carried-state cotangent);
 # then the chained reverse over the minutes in ATLANTIC_STG_MINUTES for LWP and DWP. Diagnostic: numbers
 # are recorded, no gate is applied and nothing here validates a gradient.
+# ---- STGOPT: optimized staged VJP (shared primal-only forward) against the legacy staged VJP on the same blocks ----
+if "STGOPT" in phases
+    VJP_MODE == "staged" || error("STGOPT needs ATLANTIC_VJP=staged")
+    relerr_(a, b) = maximum(abs.(a .- b)) / max(maximum(abs, b), floatmin())
+    opt = Dict{String, Any}()
+    entries, _ = minute_entries(minutes)
+    λc = Dict(c => λ0 for c in (:LWP, :DWP))
+    for j = per_record:-1:(per_record - parse(Int, get(ENV, "ATLANTIC_STGOPT_BLOCKS", "3")) + 1)
+        b = (minutes - 1) * per_record + j
+        for c in (:LWP, :DWP)
+            gL, gD = block_seed(b, c)
+            r = Dict{Symbol, Any}()
+            for (lab, f) in ((:legacy, staged_vjp), (:fast, staged_vjp_fast))
+                load_compiled!(entries[j])
+                t = @elapsed (f(reactant_model, model_adjoint, reactant_tendencies, tendency_adjoint, reactant_controls,
+                    control_adjoint, reactant_block_inputs(b, gL, gD), λc[c], dt); g = Array(control_adjoint))
+                r[lab] = (; g, λ = host(adjoint_of_carried()), λd = adjoint_of_carried(), t,
+                    state = Dict(n => Array(interior(fl)) for (n, fl) in pairs(carried(reactant_model))))
+            end
+            L, F = r[:legacy], r[:fast]
+            opt["b$(b)_$(c)"] = Dict("control_bitwise" => F.g == L.g, "control_rel" => relerr_(F.g, L.g),
+                "lambda_bitwise" => all(n -> F.λ.state[n] == L.λ.state[n], keys(L.λ.state)),
+                "lambda_rel" => Dict(String(n) => relerr_(F.λ.state[n], L.λ.state[n]) for n in keys(L.λ.state)),
+                "output_state_bitwise" => all(n -> F.state[n] == L.state[n], keys(L.state)),
+                "output_state_rel" => maximum(relerr_(F.state[n], L.state[n]) for n in keys(L.state)),
+                "exec_s" => [L.t, F.t])
+            λc[c] = L.λd
+            note("STGOPT"; b, c, d = opt["b$(b)_$(c)"])
+        end
+    end
+    opt["timing_legacy"] = Dict(String(k) => v for (k, v) in STG_T[:legacy])
+    opt["timing_fast"] = Dict(String(k) => v for (k, v) in STG_T[:fast])
+    results["STGOPT"] = opt; save_ma30()
+end
+
 if "STG" in phases
     VJP_MODE == "monolithic" || error("STG compares against the monolithic VJP")
     relerr(a, b) = maximum(abs.(a .- b)) / max(maximum(abs, b), floatmin())

@@ -267,27 +267,79 @@ end
 # Same call signature as the compiled monolithic thunk, so reverse_sweeps can use it unchanged.
 # The piece VJPs also serve as the forward pass (their primal output is the next piece's entry state);
 # the shadow and dx are zeroed by the last piece before the reverse chain.
-function staged_vjp(m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt)
+const STG_T = Dict(:legacy => Dict(:snap => 0.0, :restore => 0.0, :fwd => 0.0, :rev => 0.0, :calls => 0.0),
+    :fast => Dict(:snap => 0.0, :restore => 0.0, :fwd => 0.0, :rev => 0.0, :calls => 0.0, :fwd_reused => 0.0))
+function staged_vjp(m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt; T = STG_T[:legacy])
+    T[:calls] += 1
     inp = merge(inp, (; tn = on_r([0.0])))
     snaps = Vector{Any}(undef, length(STG_PIECES))
     tn = 0.0
     for (k, (name, _, stage)) in enumerate(STG_PIECES)
-        snaps[k] = stg_snap()
+        T[:snap] += @elapsed snaps[k] = stg_snap()
         name === :S1a && (tn = Float64(Reactant.to_number(m.clock.time)); inp = merge(inp, (; tn = on_r([tn]))))
         k == length(STG_PIECES) && break
         m.clock.stage = stage
-        stg_compiled[stg_key(name, stage)](m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt)
+        T[:fwd] += @elapsed stg_compiled[stg_key(name, stage)](m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt)
     end
+    stg_reverse!(m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt, snaps, T)
+    return nothing
+end
+function stg_reverse!(m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt, snaps, T)
+    local final
     for k = length(STG_PIECES):-1:1
         name, _, stage = STG_PIECES[k]
-        stg_restore!(snaps[k])
+        T[:restore] += @elapsed stg_restore!(snaps[k])
         m.clock.stage = stage
-        stg_compiled[stg_key(name, stage)](m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt)
+        T[:rev] += @elapsed stg_compiled[stg_key(name, stage)](m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt)
         if k == length(STG_PIECES)
-            global stg_final = stg_snap()   # block output state (S3t's primal result)
+            T[:snap] += @elapsed final = stg_snap()   # block output state (S3t's primal result)
         end
     end
-    stg_restore!(stg_final)   # leave the model at the block output, as the monolithic thunk does
+    T[:restore] += @elapsed stg_restore!(final)   # leave the model at the block output, as the monolithic thunk does
     m.clock.stage = 1
+    return nothing
+end
+
+# ---- optimized staged VJP (ATLANTIC_STG_FAST=true; checked against staged_vjp by the STGOPT phase) ----
+# 1. Forward through primal-only piece executables (no reverse work in the forward pass).
+# 2. The forward (piece-entry snapshots) is computed once per loaded entry state and reused by every component
+#    VJP of that block: reverse_sweeps loads the same entry snapshot (load_compiled!) before each component, and
+#    the forward pieces do not read the seeds (gL, gD, λ enter only S3t, which runs in the reverse pass).
+stg_primal = Dict{Symbol, Any}()
+let s0 = stg_snap()
+    for (name, f, stage) in unique(p -> stg_key(p[1], p[3]), STG_PIECES[1:end-1])
+        stg_restore!(s0)
+        reactant_model.clock.stage = stage
+        t = @elapsed stg_primal[stg_key(name, stage)] = with_large_stack(
+            () -> Reactant.@compile compile_options = opts f(reactant_model, reactant_tendencies, reactant_controls,
+                stg_inputs(1, 1.0, aD[1]), λ0, dt))
+        stg_compile_s["primal_" * String(stg_key(name, stage))] = t
+    end
+    stg_restore!(s0)
+    results["STG_compile_s"] = stg_compile_s
+    save_ma30()
+end
+const STG_FWD_CACHE = Ref{Any}(nothing)   # (entry, snaps, tn)
+function staged_vjp_fast(m, model_adjoint, G, tendency_adjoint, x, dx, inp, λ, Δt; T = STG_T[:fast])
+    T[:calls] += 1
+    entry = LAST_LOADED[]
+    c = STG_FWD_CACHE[]
+    if c !== nothing && entry !== nothing && c.entry === entry
+        T[:fwd_reused] += 1
+        snaps, tn = c.snaps, c.tn
+    else
+        snaps = Vector{Any}(undef, length(STG_PIECES))
+        tn = 0.0
+        tinp = merge(inp, (; tn = on_r([0.0])))
+        for (k, (name, _, stage)) in enumerate(STG_PIECES)
+            T[:snap] += @elapsed snaps[k] = stg_snap()
+            name === :S1a && (tn = Float64(Reactant.to_number(m.clock.time)); tinp = merge(tinp, (; tn = on_r([tn]))))
+            k == length(STG_PIECES) && break
+            m.clock.stage = stage
+            T[:fwd] += @elapsed stg_primal[stg_key(name, stage)](m, G, x, tinp, λ, Δt)
+        end
+        STG_FWD_CACHE[] = (; entry, snaps, tn)
+    end
+    stg_reverse!(m, model_adjoint, G, tendency_adjoint, x, dx, merge(inp, (; tn = on_r([tn]))), λ, Δt, snaps, T)
     return nothing
 end

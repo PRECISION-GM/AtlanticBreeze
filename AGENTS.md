@@ -20,3 +20,17 @@
   Keep job histories and debugging narratives in reports, not in the main simulation path.
 - Keep refactors separate from numerical changes. Check parsed syntax equivalence for formatting
   changes and run Julia validation only on allocated compute nodes.
+
+## Reactant gradients
+
+- Use `julia -O0` for Reactant work.
+- Follow `examples/single_column_parameter_estimation.jl` in Oceananigans: a simple simulation
+  loop and trajectory loss, differentiated with `Enzyme.gradient` and compiled by Reactant.
+- Never transfer data between CPU and GPU during forward or reverse stepping, except for
+  explicit external I/O. Keep state, adjoints, controls, observations, and accumulation on device.
+- Let Reactant manage checkpointing and recomputation. Do not implement application-managed
+  adjoint checkpoints, host tapes, step snapshots, or replay/restore loops. Internal reverse
+  checkpoints are not an I/O exception.
+- Review the gradient architecture and its dependencies before launching expensive runs.
+  If the built-in path cannot run a 128^3 gradient on a large GPU, isolate and report that
+  limitation upstream instead of introducing a manual checkpointing fallback.

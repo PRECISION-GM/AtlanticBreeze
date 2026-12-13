@@ -14,10 +14,15 @@ The scripts follow the physical setup used in the Breeze and Oceananigans exampl
   runs the simulation and writes diagnostics.
 - `scripts/train.jl` contains the original two-control finite-difference optimizer.
 - `scripts/window_gradient.jl` defines the observation-window gradient experiments.
-- `scripts/block_chain.jl` tests differentiation through checkpointed simulation blocks.
-  Its linear test objective is separate from the 90-minute observation loss.
-- The remaining gradient and restart scripts are diagnostic experiments; their completion alone
+- The remaining gradient scripts are diagnostic experiments; their completion alone
   does not establish a validated gradient or trained model.
+
+Gradient implementations must follow the [Oceananigans single-column parameter-estimation example](https://github.com/CliMA/Oceananigans.jl/blob/main/examples/single_column_parameter_estimation.jl):
+run the simulation and compute the trajectory loss inside one compiled function, then use
+`Enzyme.gradient` to differentiate it. Reactant manages checkpointing and recomputation.
+Do not transfer data between CPU and GPU during stepping except for external I/O, or add
+application-managed adjoint checkpoints, tapes, or replay loops. The former manual block-chain
+and staged-reverse drivers have been removed; their replacement is under implementation.
 
 ## Keep it small
 

@@ -23,7 +23,7 @@
 
 ## Reactant gradients
 
-- Use `julia -O0` for Reactant work.
+- Use Julia 1.13.5 with `-O0` for Reactant work.
 - Follow `examples/single_column_parameter_estimation.jl` in Oceananigans: a simple simulation
   loop and trajectory loss, differentiated with `Enzyme.gradient` and compiled by Reactant.
 - Never transfer data between CPU and GPU during forward or reverse stepping, except for

@@ -36,7 +36,7 @@ const CONTROL_FIELDS = (T = 3, q = 4, w = 5, ug = 6, vg = 7)
 Build the model once, outside any compiled function. Returns the model, the handles the
 controls write to, and their reference values.
 """
-function build_case(input; nx, state_file, state_sha256, window = 5400.0, architecture = ReactantState())
+function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 5400.0, architecture = ReactantState())
     config = TOML.parsefile(joinpath(input, "interval.toml"))
     Oceananigans.defaults.FloatType = Float64
     faces = vec(readdlm(joinpath(input, "faces.csv"), ',', Float64))
@@ -46,8 +46,8 @@ function build_case(input; nx, state_file, state_sha256, window = 5400.0, archit
     times = unique(forcing_data[:, 1])
     columns(c) = [forcing_data[forcing_data[:, 1] .== t, c] for t in times]
 
-    grid = RectilinearGrid(architecture, Float64; size = (nx, nx, length(z)), x = (0, nx * 100),
-                           y = (0, nx * 100), z = faces, halo = (5, 5, 5),
+    grid = RectilinearGrid(architecture, Float64; size = (nx, nx, length(z)), x = (0, nx * dx),
+                           y = (0, nx * dx), z = faces, halo = (5, 5, 5),
                            topology = (Periodic, Periodic, Bounded))
     constants = Breeze.ThermodynamicConstants(Float64)
     surface_pressure = initial[1, 2] * exp(9.80665 * z[1] / (287.05 * initial[1, 3] * (initial[1, 2] / 1e5)^0.2857))
@@ -124,7 +124,7 @@ function build_case(input; nx, state_file, state_sha256, window = 5400.0, archit
     handles = (; series, multipliers, surface_temperature,
                  sst = Reactant.to_rarray(copy(sst_knots)), times = Reactant.to_rarray(times))
     references = (; series = reference_series, sst = Reactant.to_rarray(sst_knots))
-    return (; model, config, z, faces, pressure, handles, references, stock_microphysics, t0, window)
+    return (; model, config, z, faces, pressure, handles, references, stock_microphysics, t0, window, dx)
 end
 
 """

@@ -1,4 +1,4 @@
-# Shared Reactant compile options for every compile in this runner (gradient.jl entry point and test_small.jl).
+# Reactant compile options for atlantic_breeze_gradient_test.jl.
 #
 # Oceananigans' recommended options: ext/OceananigansReactantExt/compile_options.jl,
 # CliMA/Oceananigans.jl main (blob 9f4b412efcbdf703ccc1e0b05cb977cea525603e; identical text in Oceananigans 0.119.0).

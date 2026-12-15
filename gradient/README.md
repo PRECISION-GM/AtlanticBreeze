@@ -1,13 +1,13 @@
 # Trajectory gradients
 
-[`gradient.jl`](gradient.jl) is the current ENA gradient entry point, derived from
+[`atlantic_breeze_gradient_test.jl`](atlantic_breeze_gradient_test.jl) is the current ENA gradient entry point, derived from
 the frozen `atl-gradient-r24` experiment with warm-rain-only P3 controls. It builds the case, runs the simulation,
 computes the trajectory loss, and calls `Enzyme.gradient(ReverseWithPrimal, ...)`
 inside `Reactant.@compile`. The simulation uses Reactant's automatic
 `Binomial` checkpointing. There is no application-managed adjoint tape or replay loop.
 The entry point is a plain Julia script: running it executes the setup, compilation,
-and gradient calculation directly. `cost.jl` holds the shared definitions used by
-the entry point and small-case diagnostic; loading those definitions does not run a case.
+and gradient calculation directly. `cost` and `cost_and_gradient` are defined directly in the script.
+The script records setup, compilation, first-call, and three synchronized warm-call timings separately.
 
 The controls are the complete height/time arrays for temperature and moisture
 forcing, large-scale vertical velocity, and geostrophic winds; the SST time knots;
@@ -33,8 +33,7 @@ and table increments, so a previous candidate cannot change the fixed values.
 
 | File | Purpose |
 | --- | --- |
-| `gradient.jl` | Executable setup, compilation, and gradient calculation |
-| `cost.jl` | Shared cost and gradient definitions; no execution on include |
+| `atlantic_breeze_gradient_test.jl` | Case setup, cost, gradient, compilation and timing |
 | `case.jl` | Model construction, forcing inputs, SST interpolation, and solar position |
 | `objective.jl` | Device records and the seven-block trajectory objective |
 | `p3_tables.jl` | Earlier fall-law calibration helper; not included by the current driver |
@@ -42,7 +41,8 @@ and table increments, so a previous candidate cannot change the fixed values.
 | `observations/` | Observation reader, frozen targets, and pure loss functions |
 | `radar/`, `radar_batched.jl` | Radar operator and batched device implementation |
 | `compile_options.jl` | Shared Oceananigans compiler options plus `while_deadresult` exclusion |
-| `test_small.jl` | Bounded gradient/finite-difference and profiling diagnostic |
+| `gradient_checks.jl` | Optional coordinate finite differences after timing |
+| `prepare_resolution_states.jl` | Initial states for the fixed-domain compile benchmark |
 | `preflight_options.jl` | Small compiler-option diagnostic |
 | `check_warm_rain.jl` | CPU checks of the warm-rain mask, fixed values, and candidate reset |
 
@@ -56,7 +56,8 @@ it retains the trajectory objective and the model's baseline parameter values.
 
 ## Environment and execution
 
-Always use **Julia 1.12.7 with `-O0`**. Run Julia, package setup, compilation, and
+Use **Julia 1.13.5 with `-O0`** for current work. Historical 1.12.7 timings remain
+labeled with that version and are not matched resolution benchmarks. Run Julia, package setup, compilation, and
 tests on an allocated compute node, never the cluster login node.
 
 `environment/Project.toml` and `environment/Manifest.toml` are the exact r24
@@ -78,23 +79,43 @@ checks in `microphysics/p3_traced.jl` and `p3_phase2.jl` reject a different mode
 The older `gradient/Project.toml` and `gradient/Manifest.toml` belong to the legacy
 `scripts/check_gradients.jl` diagnostic, not this driver.
 
-On the existing cluster, inside an allocated GPU job, activate the same environment:
+The new Julia 1.13.5 environment is being checked in an isolated project at
+`/shared/greg_aeolus_earth/compile-src/atl-resolution-julia1135/env`. The r24
+manifest is the starting point; inspect `manifest.diff` before interpreting timings.
+Inside an allocated GPU job, use the verified project and existing compiler library:
 
 ```sh
 source /shared/greg_aeolus_earth/compile-src/upstream-c02c14b5/env.sh
 export ATLANTIC_COMPILER_ROOT=/shared/greg_aeolus_earth/compile-src/upstream-c02c14b5
+export BENCHMARK_ROOT=/shared/greg_aeolus_earth/compile-src/atl-resolution-julia1135
+export JULIA_DEPOT_PATH="$BENCHMARK_ROOT/depot:$JULIA_DEPOT_PATH"
 export REACTANT_TINY_CACHE=1 REACTANT_TINY_HOST=1 REACTANT_DEDUPE_RAISED=1
 export XLA_REACTANT_GPU_PREALLOCATE=false
 export XLA_FLAGS=--xla_disable_hlo_passes=multi_output_fusion
-julia +1.12.7 -O0 --startup-file=no --project="$U/env" \
+julia +1.13.5 -O0 --startup-file=no --project="$BENCHMARK_ROOT/env" \
   -L "$ATLANTIC_COMPILER_ROOT/assert_lib.jl" \
-  /path/to/AtlanticBreeze/gradient/gradient.jl /path/to/interval-v2 128 12
+  /path/to/AtlanticBreeze/gradient/atlantic_breeze_gradient_test.jl /path/to/interval-v2 128 12
 ```
 
 The library assertion retains the experiment's loaded-library provenance check.
-For the small diagnostic, execute `test_small.jl` with the same environment and
-arguments `/path/to/interval-v2 8 10 4` (after the same library assertion).
-Small windows are engineering diagnostics, not full-case calibration.
+The fourth script argument is the duration in minutes (default 90). For a short
+compile test use 10 minutes, a matching state file, and checkpoint budget 16.
+Set `ATLANTIC_CHECK_GRADIENT=true` to run the coordinate finite-difference checks
+after timing. Short windows are engineering diagnostics, not full-case calibration.
+
+The resolution benchmark uses 16², 32², 64², and 128² horizontal grids over the
+same 12.8 km square, all with 155 vertical levels, Δt=1 s, 10 minutes plus a
+20 s radar tail, and automatic Binomial16 checkpointing. Initial states are
+horizontal block averages of the same cloudy 128² state; this is a compiler
+scaling experiment, not a physical convergence study. `ATLANTIC_DX` sets grid
+spacing and the radar shear operator consistently. Each case runs in a fresh
+process with the same compiler options. Full IR dumps and nsys profiling are
+disabled during timing. The old dump-heavy r24 timings are therefore not an
+isolated compiler-version comparison.
+
+`ATLANTIC_TIMING_FILE` selects the TOML timing output. Compile timings are saved
+before execution so an execution OOM does not erase a completed compile result.
+A finite gradient or a completed timing is not a gradient-validation claim.
 
 Raw observations, prepared targets, scattering tables, and initial-state files
 remain external. Defaults retain the r24 cluster locations. To relocate them:
@@ -105,7 +126,7 @@ remain external. Defaults retain the r24 cluster locations. To relocate them:
 | `ATLANTIC_RADAR_TARGETS` | Prepared `targets_radar.jls` with the existing masks/sign convention |
 | `ATLANTIC_RADAR_TABLE` | Approved 512-knot 35 GHz Mie spline `table.jls` |
 | `ATLANTIC_WINDOW_STATE` | Full-grid `window_state_n128_4fe67da.jls` |
-| `ATLANTIC_WINDOW_STATE_N8` | Small-grid `window_state_n8_74f0fa9.jls` |
+| `ATLANTIC_WINDOW_STATE_SHA256` | Expected checksum when using another initial-state file |
 
 The initial-state SHA256 checks remain unchanged. The positional input directory
 must contain `interval.toml`, `faces.csv`, `initial.csv`, and `forcing.csv`.
@@ -131,3 +152,9 @@ execution (620 in the 620-step forward range). Their source is unresolved. Thus
 the requirement of no CPU/GPU transfer during stepping has **not** been met, even
 though application-managed checkpoint/replay code has been removed. These known
 issues are retained explicitly rather than hidden by the source publication.
+
+The renamed, self-contained driver passed 16/16 warm-rain checks and all six
+source parse checks on Julia 1.13.5 with `-O0` (CPU job 30750). The isolated
+environment/GPU smoke is job 30749; resolution benchmark 30751 waits for its
+success. Those compilation results are pending. The superseded Julia 1.12
+job 30748 was cancelled before Julia or a test started.

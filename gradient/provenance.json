@@ -1,0 +1,124 @@
+{
+  "snapshot": "atl-gradient-r24",
+  "source_root": "/shared/greg_aeolus_earth/compile-src/atl-gradient-r24",
+  "Breeze_commit": "e14ff9287f27e1e0bc1ddb96eadc38fb9bee3fc1",
+  "Reactant_commit": "60eefa3f7ee8100a5266d593597b38c0b6057606",
+  "libReactantExtra_sha256": "ff065aed87784ec69f5feb985d68e3b76fffddb708afc47c65ee8965868d74d3",
+  "changes": "Local source dependencies bundled; source include roots are repository-relative; external data locations may be overridden by environment variables. No numerical function bodies changed.",
+  "files": [
+    {
+      "path": "gradient/gradient.jl",
+      "source_sha256": "cd8a1b9dbaba7beeeb4e1b8f0ee5f99650b155085c3ccc09e77c54baf5c38246",
+      "published_sha256": "43d72cb2bf9e4872ea4ba96f0e486a08e49e3a525add8116cad5daeceefa5843",
+      "modified_for_publication": true
+    },
+    {
+      "path": "gradient/case.jl",
+      "source_sha256": "b0ad51c5e8b00b6eb12fa35125888db4502e417f11db2fe4d0a48b2a667fa542",
+      "published_sha256": "b0ad51c5e8b00b6eb12fa35125888db4502e417f11db2fe4d0a48b2a667fa542",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/objective.jl",
+      "source_sha256": "f05c278b449f66e94fb6bca7f9fab702997de3b5340be1bfa4e50f0a5c8b8cfa",
+      "published_sha256": "f05c278b449f66e94fb6bca7f9fab702997de3b5340be1bfa4e50f0a5c8b8cfa",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/p3_tables.jl",
+      "source_sha256": "8923ae1473d289600d808d2945836762960e2119ed07bb001af1019ec67444b3",
+      "published_sha256": "8923ae1473d289600d808d2945836762960e2119ed07bb001af1019ec67444b3",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/radar_batched.jl",
+      "source_sha256": "117d6f054bfb43a8eeb9956799312c5429b7a4757bfe45b4e47ca91fd702fd76",
+      "published_sha256": "117d6f054bfb43a8eeb9956799312c5429b7a4757bfe45b4e47ca91fd702fd76",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/compile_options.jl",
+      "source_sha256": "204d954ae937482242a046c55946e5c51170726c17f95ab1c7ee55877bb15b16",
+      "published_sha256": "204d954ae937482242a046c55946e5c51170726c17f95ab1c7ee55877bb15b16",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/test_small.jl",
+      "source_sha256": "57e1f7a85f66eea39b25fb4d61d435f4bc91cc2c639cdc01c23781866662424a",
+      "published_sha256": "75f135e9d4e2551b6b38edf8fa7fe2955131b8f04fa0c01df42c9a15ba1d8ca1",
+      "modified_for_publication": true
+    },
+    {
+      "path": "gradient/preflight_options.jl",
+      "source_sha256": "2c3c44f59d17fe5d9256ff13d11a6461e9b4dfcdf48cbd8210b559a9f310c6be",
+      "published_sha256": "2c3c44f59d17fe5d9256ff13d11a6461e9b4dfcdf48cbd8210b559a9f310c6be",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/observations/v2.1/freeze_v21.jl",
+      "source_sha256": "0cb5c5d7fa0f98416b44b24762887c6881c0b05b569405a1d4ddaba4f418abec",
+      "published_sha256": "0cb5c5d7fa0f98416b44b24762887c6881c0b05b569405a1d4ddaba4f418abec",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/observations/v2.1/loss_v2.jl",
+      "source_sha256": "33c16a7553d2bc381092697583a5f27df926b123734250ab98ba30fc27a167dd",
+      "published_sha256": "33c16a7553d2bc381092697583a5f27df926b123734250ab98ba30fc27a167dd",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/observations/obs_operators.jl",
+      "source_sha256": "7a3f2f25a3fd2fa2682e887621a45dd430db5c58a03468bcf3e9623c340f4d06",
+      "published_sha256": "7a3f2f25a3fd2fa2682e887621a45dd430db5c58a03468bcf3e9623c340f4d06",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/microphysics/p3_traced.jl",
+      "source_sha256": "ee897663c1f66f419be836ef7522c1c2ea567f18e8bfd6fcc1dbf5e4da8fd70d",
+      "published_sha256": "ee897663c1f66f419be836ef7522c1c2ea567f18e8bfd6fcc1dbf5e4da8fd70d",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/microphysics/p3_registry.jl",
+      "source_sha256": "eb71df594d1113f8667af0a6297a9946d9f25d7e167d099a03deedfad448d6f5",
+      "published_sha256": "eb71df594d1113f8667af0a6297a9946d9f25d7e167d099a03deedfad448d6f5",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/microphysics/p3_registry.tsv",
+      "source_sha256": "40b567c8b7df0e4c44e29b389b5ce146b02a480a4dc676ed95a11c6dfc9b6728",
+      "published_sha256": "40b567c8b7df0e4c44e29b389b5ce146b02a480a4dc676ed95a11c6dfc9b6728",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/microphysics/p3_phase2.jl",
+      "source_sha256": "94dd1a2638766227206678c9dc6e34bf71e76e8e465aa95aee263c6318efaa94",
+      "published_sha256": "94dd1a2638766227206678c9dc6e34bf71e76e8e465aa95aee263c6318efaa94",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/microphysics/p3_dual.jl",
+      "source_sha256": "9c5a29bad524ba9216aca6eb38a3c46adc907c32178920bf8d3798e0dc2ff06a",
+      "published_sha256": "9c5a29bad524ba9216aca6eb38a3c46adc907c32178920bf8d3798e0dc2ff06a",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/radar/radar_local_spline.jl",
+      "source_sha256": "12df90bdbcb25027092954ebd8b9054228fad5aa033e7b18a534d32b14108284",
+      "published_sha256": "12df90bdbcb25027092954ebd8b9054228fad5aa033e7b18a534d32b14108284",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/environment/Project.toml",
+      "source_sha256": "9a565877805a330685d0704046239ff02b56d056072454c50517dcef6c03034d",
+      "published_sha256": "9a565877805a330685d0704046239ff02b56d056072454c50517dcef6c03034d",
+      "modified_for_publication": false
+    },
+    {
+      "path": "gradient/environment/Manifest.toml",
+      "source_sha256": "0b7def0f99864641c880c509ef134d0e91e639f876ec26db060356705a914b98",
+      "published_sha256": "0b7def0f99864641c880c509ef134d0e91e639f876ec26db060356705a914b98",
+      "modified_for_publication": false
+    }
+  ]
+}

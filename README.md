@@ -13,7 +13,9 @@ The scripts follow the physical setup used in the Breeze and Oceananigans exampl
   surface fluxes, radiation, dynamics, and initial conditions in that order. Its `forecast` function
   runs the simulation and writes diagnostics.
 - `scripts/train.jl` contains the original two-control finite-difference optimizer.
-- `scripts/window_gradient.jl` defines the observation-window gradient experiments.
+- [`gradient/gradient.jl`](gradient/gradient.jl) is the current trajectory-gradient entry point;
+  [`gradient/README.md`](gradient/README.md) describes its source dependencies, pinned environment, and validation status.
+- `scripts/window_gradient.jl` contains earlier observation-window gradient experiments.
 - The remaining gradient scripts are diagnostic experiments; their completion alone
   does not establish a validated gradient or trained model.
 
@@ -22,7 +24,10 @@ run the simulation and compute the trajectory loss inside one compiled function,
 `Enzyme.gradient` to differentiate it. Reactant manages checkpointing and recomputation.
 Do not transfer data between CPU and GPU during stepping except for external I/O, or add
 application-managed adjoint checkpoints, tapes, or replay loops. The former manual block-chain
-and staged-reverse drivers have been removed; their replacement is under implementation.
+and staged-reverse drivers have been removed. Their replacement is published in `gradient/`,
+using `run!`, `Enzyme.gradient`, and Reactant automatic checkpointing. Its gradients remain
+experimental: the latest completed small-grid test disagrees with finite differences, and
+profiling found small host readbacks inside compiled execution; both are under investigation.
 
 ## Keep it small
 

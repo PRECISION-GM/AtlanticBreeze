@@ -1,0 +1,114 @@
+# Trajectory gradients
+
+[`gradient.jl`](gradient.jl) is the current ENA gradient entry point, published from
+the frozen `atl-gradient-r24` experiment. It builds the case, runs the simulation,
+computes the trajectory loss, and calls `Enzyme.gradient(ReverseWithPrimal, ...)`
+inside `Reactant.@compile`. The simulation uses Reactant's automatic
+`Binomial` checkpointing. There is no application-managed adjoint tape or replay loop.
+
+The controls are the complete height/time arrays for temperature and moisture
+forcing, large-scale vertical velocity, and geostrophic winds; the SST time knots;
+and the enabled P3 parameter coordinates. The seven loss blocks cover water paths,
+cloud geometry, cloud presence, PWV, and radar velocity, width, and reflectivity.
+The default case is 128 × 128 × 155 at 100 m, anelastic, WENO5, no explicit closure,
+prognostic aerosol, P3, and ecCKD with the continued column. The default window is
+90 minutes from the supplied cloudy initial state, plus the radar sampling tail.
+Initial-state and frozen observation-target derivatives are excluded.
+
+## Source dependencies
+
+| File | Purpose |
+| --- | --- |
+| `gradient.jl` | Cost, gradient, compilation, and entry point |
+| `case.jl` | Model construction, forcing inputs, SST interpolation, and solar position |
+| `objective.jl` | Device records and the seven-block trajectory objective |
+| `p3_tables.jl` | Differentiable rain-table regeneration inside the cost |
+| `microphysics/` | P3 parameter registry, traced wrappers, and fall-law helpers |
+| `observations/` | Observation reader, frozen targets, and pure loss functions |
+| `radar/`, `radar_batched.jl` | Radar operator and batched device implementation |
+| `compile_options.jl` | Shared Oceananigans compiler options plus `while_deadresult` exclusion |
+| `test_small.jl` | Bounded gradient/finite-difference and profiling diagnostic |
+| `preflight_options.jl` | Small compiler-option diagnostic |
+
+All application source includes are in this repository. The Breeze package's
+`examples/lasso_ena/LassoENA.jl` is also imported; use the pinned Breeze checkout.
+`provenance.json` records original and published file hashes. Publication changes
+only the source import locations, optional data-path overrides, and a usage comment;
+the numerical function bodies are unchanged from r24.
+
+## Environment and execution
+
+Always use **Julia 1.12.7 with `-O0`**. Run Julia, package setup, compilation, and
+tests on an allocated compute node, never the cluster login node.
+
+`environment/Project.toml` and `environment/Manifest.toml` are the exact r24
+environment snapshot. They retain the original paths for experimental Breeze and
+Reactant checkouts. They are provenance, not a portable stock-package environment:
+
+- Breeze: `e14ff9287f27e1e0bc1ddb96eadc38fb9bee3fc1` (0.15.0).
+- Reactant: `60eefa3f7ee8100a5266d593597b38c0b6057606` (0.2.312 with local compiler work).
+- Oceananigans: 0.117.2, tree `10751f2a96272e0caa66b342c2990b9885f4a21b`.
+- Enzyme: 0.13.220; NumericalRadiation: 0.2.1; CUDA: 6.4.1.
+- The manifest lists Reactant_jll 0.0.451+0, but the experiment overrides its
+  library with a local build. Loaded `libReactantExtra.so` SHA256:
+  `ff065aed87784ec69f5feb985d68e3b76fffddb708afc47c65ee8965868d74d3`.
+
+The custom compiler binary and package checkouts are external dependencies, not
+vendored here. Do not infer the loaded library from the manifest version alone or
+silently replace these packages with current registry releases. P3 source-hash
+checks in `microphysics/p3_traced.jl` and `p3_phase2.jl` reject a different model.
+The older `gradient/Project.toml` and `gradient/Manifest.toml` belong to the legacy
+`scripts/check_gradients.jl` diagnostic, not this driver.
+
+On the existing cluster, inside an allocated GPU job, activate the same environment:
+
+```sh
+source /shared/greg_aeolus_earth/compile-src/upstream-c02c14b5/env.sh
+export ATLANTIC_COMPILER_ROOT=/shared/greg_aeolus_earth/compile-src/upstream-c02c14b5
+export REACTANT_TINY_CACHE=1 REACTANT_TINY_HOST=1 REACTANT_DEDUPE_RAISED=1
+export XLA_REACTANT_GPU_PREALLOCATE=false
+export XLA_FLAGS=--xla_disable_hlo_passes=multi_output_fusion
+julia +1.12.7 -O0 --startup-file=no --project="$U/env" \
+  -e 'include(joinpath(ENV["ATLANTIC_COMPILER_ROOT"], "assert_lib.jl")); include(ARGS[1]); main(ARGS[2], 128, 12)' \
+  /path/to/AtlanticBreeze/gradient/gradient.jl /path/to/interval-v2
+```
+
+The library assertion retains the experiment's loaded-library provenance check.
+For the small diagnostic, execute `test_small.jl` with the same environment and
+arguments `/path/to/interval-v2 8 10 4` (after the same library assertion).
+Small windows are engineering diagnostics, not full-case calibration.
+
+Raw observations, prepared targets, scattering tables, and initial-state files
+remain external. Defaults retain the r24 cluster locations. To relocate them:
+
+| Environment variable | Required artifact |
+| --- | --- |
+| `ATLANTIC_OBS_FILE` | Virendra's `20160304_obs.cdf` |
+| `ATLANTIC_RADAR_TARGETS` | Prepared `targets_radar.jls` with the existing masks/sign convention |
+| `ATLANTIC_RADAR_TABLE` | Approved 512-knot 35 GHz Mie spline `table.jls` |
+| `ATLANTIC_WINDOW_STATE` | Full-grid `window_state_n128_4fe67da.jls` |
+| `ATLANTIC_WINDOW_STATE_N8` | Small-grid `window_state_n8_74f0fa9.jls` |
+
+The initial-state SHA256 checks remain unchanged. The positional input directory
+must contain `interval.toml`, `faces.csv`, `initial.csv`, and `forcing.csv`.
+Neither external data nor package/compiler binaries are included in this source publication.
+
+## Validation status at publication
+
+Publication checks: all 16 Julia source files passed parsing with Julia 1.12.7
+`-O0` on a CPU compute node (job 30700); all 15 local source includes resolve;
+the 19 copied source/environment files match their recorded hashes. This check
+did not rerun a simulation or establish gradient correctness.
+
+This is experimental source, not a validated calibration result. The latest
+completed r23 620-step, nx8 tests produced finite gradients but disagreed with
+finite differences by many orders of magnitude. They used only the
+`while_deadresult` exclusion; the full r24 Oceananigans option test is separate.
+The small r24 compiler-option preflight passed. No validated full128 trajectory
+gradient is claimed.
+
+Runtime profiling also found small device-to-host readbacks inside compiled
+execution (620 in the 620-step forward range). Their source is unresolved. Thus
+the requirement of no CPU/GPU transfer during stepping has **not** been met, even
+though application-managed checkpoint/replay code has been removed. These known
+issues are retained explicitly rather than hidden by the source publication.

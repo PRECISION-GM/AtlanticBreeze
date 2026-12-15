@@ -196,5 +196,61 @@
         "sha256": "6be87f7d8f6316ba48de0cf7f77638625a2ff13011236bf6cf93c7defc07f39d"
       }
     ]
+  },
+  "resolution_benchmark_revision": {
+    "parent_main": "737493609bcf4452872c80952be9ea76b16afdfb",
+    "julia": "1.13.5",
+    "opt_level": 0,
+    "changes": "Rename entry and inline cost/gradient definitions. Add separate setup/compile/first/warm timing and a fixed-domain horizontal-resolution benchmark. Default physics and cost function unchanged; dx explicitly shared by grid and radar shear operator. Retire cost.jl and test_small.jl; no manual checkpoints.",
+    "nx": [
+      16,
+      32,
+      64,
+      128
+    ],
+    "domain_side_m": 12800,
+    "nz": 155,
+    "minutes": 10,
+    "radar_tail_s": 20,
+    "dt_s": 1,
+    "time_steps": 620,
+    "checkpoint_budget": 16,
+    "initial_state_method": "horizontal block averages of the same cloudy 128x128 state, unchanged vertical grid; compiler engineering experiment",
+    "mlir_dumps": false,
+    "preflight": "pending on Julia 1.13.5 compute node",
+    "files": [
+      {
+        "path": "gradient/atlantic_breeze_gradient_test.jl",
+        "sha256": "1e5937c95fbb20d7843645f204f9ad20b60b7ec1000ebaa4217c6c0b03ce036c"
+      },
+      {
+        "path": "gradient/case.jl",
+        "sha256": "b5322cb9a176567fcb843cae0abfdfa4ab46f23be4923c645ec7c73278d2e1dc"
+      },
+      {
+        "path": "gradient/objective.jl",
+        "sha256": "f7747d87058dff6afcc4f6f5eb045edd97e596ade7be1acc1f9e77d80474dea4"
+      },
+      {
+        "path": "gradient/gradient_checks.jl",
+        "sha256": "7af812cad5aee09e3ceb622961db81ec36a2c2029c4fc714ab05c95a01452b9d"
+      },
+      {
+        "path": "gradient/prepare_resolution_states.jl",
+        "sha256": "b5c2f1382dceea6a364e1d8ede01e6c46a6abdd5cbf9b0f8babe5139c3127ebf"
+      },
+      {
+        "path": "gradient/benchmark_resolutions.sbatch",
+        "sha256": "43a0506b828bd2cdd6879c77964a7f45e2a461a117f1766560af5aea2a6506a3"
+      },
+      {
+        "path": "gradient/compile_options.jl",
+        "sha256": "9864a6950e7d1c9de6f372b58b9d7988f3beea3ce1328a223a3bcf863cd8a4d2"
+      },
+      {
+        "path": "gradient/check_warm_rain.jl",
+        "sha256": "c989a6ff379d3421e97c0bf64dd681a6842294197a7f7f0fe96f279c385204a6"
+      }
+    ]
   }
 }

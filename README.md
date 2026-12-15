@@ -13,7 +13,7 @@ The scripts follow the physical setup used in the Breeze and Oceananigans exampl
   surface fluxes, radiation, dynamics, and initial conditions in that order. Its `forecast` function
   runs the simulation and writes diagnostics.
 - `scripts/train.jl` contains the original two-control finite-difference optimizer.
-- [`gradient/gradient.jl`](gradient/gradient.jl) is the current trajectory-gradient entry point;
+- [`gradient/atlantic_breeze_gradient_test.jl`](gradient/atlantic_breeze_gradient_test.jl) is the current trajectory-gradient entry point;
   [`gradient/README.md`](gradient/README.md) describes its source dependencies, pinned environment, and validation status.
 - `scripts/window_gradient.jl` contains earlier observation-window gradient experiments.
 - The remaining gradient scripts are diagnostic experiments; their completion alone

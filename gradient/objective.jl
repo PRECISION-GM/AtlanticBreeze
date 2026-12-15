@@ -83,7 +83,7 @@ function freeze_objective(case; Δt, spec = SpecV21())
     device = Reactant.to_rarray
     constants = (; steps_per_record, dz = device(diff(case.faces)), zf = device(case.faces),
                    gate_weights = device(gate_weights(case.faces, radar.z_m[gates], RADAR_GATE)),
-                   columns = radar_columns(size(case.model.grid, 1)), z = device(case.z), dx = 100.0,
+                   columns = radar_columns(size(case.model.grid, 1)), z = device(case.z), dx = case.dx,
                    offsets = round.(Int, RADAR_OFFSETS ./ Δt),
                    scattering, doppler_sign = radar.sign_config.sign_multiplier_to_downward_positive == -1 ? 1.0 : -1.0)
     records = map(device, (L = zeros(n_records), D = zeros(n_records), PWV = zeros(n_records),

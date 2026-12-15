@@ -39,10 +39,8 @@ function test_small(input, nx, minutes, budget)
     qcl = Array(interior(case.model.microphysical_fields.ρqᶜˡ)) ./ ρ
     @printf "STATE t0=%.1f cloudy_cells=%d (ρqᶜˡ/ρ > 1e-5)\n" case.t0 count(>(1e-5), qcl)
     stage_mark("STATE")
-    increments0 = maximum(abs, rain_table_increments(ones(10), rain_table_quadrature(; device = identity)))
-    @printf "TABLE increments_at_theta0_maxabs=%.3g\n" increments0
-    stage_mark("TABLE")
-    increments0 == 0 || error("rain-table increments are not zero at θ = 0")
+    println("P3_CONTROLS warm_rain ", join((P3T_NAMES[i] for i in P3_ENABLED), ", "))
+    stage_mark("P3_CONTROLS")
     Δt = case.config["dt"]
     # Probe objective: windows of 5 minutes with no spin-up exclusion, so a short run has support in
     # every block. Same operators and loss code as the calibration objective; not the calibration windows.
@@ -57,8 +55,7 @@ function test_small(input, nx, minutes, budget)
     Nz = length(case.z)
     Nt = size(parent(case.handles.series.T), 4)
     frozen = (; references = case.references, targets = objective.targets, radar_targets = objective.radar_targets,
-                shape = (Nz, Nt), interior_z = 6:Nz + 5, Δt, t0 = case.t0, p3_enabled = P3_ENABLED,
-                fall_law = collect(P3F2_LAW_IDX), rain_quadrature = rain_table_quadrature())
+                shape = (Nz, Nt), interior_z = 6:Nz + 5, Δt, t0 = case.t0, p3_enabled = P3_ENABLED)
     x = Reactant.to_rarray(zeros(length(CONTROL_FIELDS) * Nz * Nt))
     s = Reactant.to_rarray(zeros(length(case.handles.sst)))
     θ = Reactant.to_rarray(zeros(length(P3_ENABLED)))

@@ -58,7 +58,8 @@ function build_case(input; nx, state_file, state_sha256, window = 5400.0, archit
 
     aerosol = L.lasso_aerosol(; setting = :aer1, reference_density = density[1], maximum_supersaturation = 0.003)
     stock_microphysics = P3Microphysics(; cloud = L.CloudDroplets(; number_concentration = 75e6), aerosol)
-    multipliers = Reactant.to_rarray(p3t_leaf(ones(P3T_N)))           # stock values; tables unchanged
+    # Fixed fall law: use the stock tables without regenerating candidate increments.
+    multipliers = Reactant.to_rarray(vcat(ones(P3T_N), zeros(3 * P3F2_NT)))
     microphysics = p3t_wrap(stock_microphysics, multipliers)
 
     series = map(c -> L.profile_time_series(grid, times, columns(c)), CONTROL_FIELDS)

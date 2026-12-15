@@ -120,5 +120,53 @@
       "published_sha256": "0b7def0f99864641c880c509ef134d0e91e639f876ec26db060356705a914b98",
       "modified_for_publication": false
     }
-  ]
+  ],
+  "warm_rain_revision": {
+    "parent_main_commit": "ea416c46fc29fae8623c4dac842a574dc0052cf9",
+    "control_mode": "warm_rain",
+    "active_p3_count": 17,
+    "fixed_groups": [
+      "fall-speed law and air-density correction",
+      "ice",
+      "aerosol activation"
+    ],
+    "changes": "Restrict P3 coordinates; reset inactive multipliers and table increments each cost call; remove rain-table regeneration from the compiled cost. Forcing, SST and trajectory objective unchanged.",
+    "validation": {
+      "cpu_job": 30745,
+      "scheduler_state": "COMPLETED",
+      "exit_code": "0:0",
+      "elapsed_seconds": 27,
+      "julia": "1.12.7",
+      "optimization_level": 0,
+      "checks_passed": 16,
+      "source_files_parsed": 4,
+      "scope": "Warm-rain mask, inactive-value resets, bounds, and syntax. No model or gradient compilation/execution; no measured speedup."
+    },
+    "files": [
+      {
+        "path": "gradient/gradient.jl",
+        "sha256": "7bfc9bddb54f73013953cac8a6f9e7498ac4348d05fd03b9ba85cfd5627d7268"
+      },
+      {
+        "path": "gradient/case.jl",
+        "sha256": "aaf26b2b23aff3c84f384640a95c7e2ff9987595154cace34559b51ffee67586"
+      },
+      {
+        "path": "gradient/test_small.jl",
+        "sha256": "69caeec647297d63d9e6647019b473c8831cc2d0387bf487b1313d10d86b6564"
+      },
+      {
+        "path": "gradient/microphysics/p3_registry.jl",
+        "sha256": "5faeba1cf8d87a6162b86020cd9c91847946669994f5efd2b2af9f63a5c20888"
+      },
+      {
+        "path": "gradient/check_warm_rain.jl",
+        "sha256": "9c110d39b8cd0c344ff724c39dd1df1167219c0e54bfe0eeb22a0b749217ca8d"
+      },
+      {
+        "path": "gradient/README.md",
+        "sha256": "3306b4f7d1f86fb468a1c2088ca5a82b29c6de78597bd8dcf667fb1bd5e418f3"
+      }
+    ]
+  }
 }

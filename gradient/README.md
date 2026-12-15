@@ -152,3 +152,9 @@ execution (620 in the 620-step forward range). Their source is unresolved. Thus
 the requirement of no CPU/GPU transfer during stepping has **not** been met, even
 though application-managed checkpoint/replay code has been removed. These known
 issues are retained explicitly rather than hidden by the source publication.
+
+The renamed, self-contained driver passed 16/16 warm-rain checks and all six
+source parse checks on Julia 1.13.5 with `-O0` (CPU job 30750). The isolated
+environment/GPU smoke is job 30749; resolution benchmark 30751 waits for its
+success. Those compilation results are pending. The superseded Julia 1.12
+job 30748 was cancelled before Julia or a test started.

@@ -217,7 +217,15 @@
     "checkpoint_budget": 16,
     "initial_state_method": "horizontal block averages of the same cloudy 128x128 state, unchanged vertical grid; compiler engineering experiment",
     "mlir_dumps": false,
-    "preflight": "pending on Julia 1.13.5 compute node",
+    "preflight": {
+      "job_id": 30750,
+      "julia": "1.13.5",
+      "opt_level": 0,
+      "state": "COMPLETED",
+      "exit_code": "0:0",
+      "mask_checks_passed": 16,
+      "files_parsed": 6
+    },
     "files": [
       {
         "path": "gradient/atlantic_breeze_gradient_test.jl",
@@ -251,6 +259,10 @@
         "path": "gradient/check_warm_rain.jl",
         "sha256": "c989a6ff379d3421e97c0bf64dd681a6842294197a7f7f0fe96f279c385204a6"
       }
-    ]
+    ],
+    "frozen_source_commit": "cca2489636b5df91e85ae15af4f219355e5d532a",
+    "setup_job": 30749,
+    "benchmark_job": 30751,
+    "benchmark_status": "PENDING environment/GPU smoke; no compile result"
   }
 }

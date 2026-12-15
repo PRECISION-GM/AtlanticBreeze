@@ -1,5 +1,5 @@
 # Cost and gradient of the ENA trajectory objective with respect to the forcing profiles, the
-# SST knots and the P3 parameters, following Oceananigans' single_column_parameter_estimation.jl.
+# SST knots and warm-rain P3 parameters, following Oceananigans' single_column_parameter_estimation.jl.
 # Reactant compiles the whole run; Reactant checkpoints the time-step loop.
 #
 #   julia +1.12.7 -O0 --project=<env> gradient.jl [input dir] [nx = 128] [checkpoint budget = 12]
@@ -12,7 +12,6 @@ const RADAR_V3 = joinpath(@__DIR__, "radar")
 const RADAR_TABLE = get(ENV, "ATLANTIC_RADAR_TABLE", "/shared/greg_aeolus_earth/compile-src/codex-radar-validation-20261211/v3/table.jls")
 const WINDOW_STATE_128 = get(ENV, "ATLANTIC_WINDOW_STATE", "/shared/greg_aeolus_earth/AtlanticBreeze-restored-ic-20261212/window_state_n128_4fe67da.jls")
 const WINDOW_STATE_128_SHA256 = "0ea44d22145dcff382f974b5e12c6be41c2e2ad29cd51af87182470e2dabfeb5"
-const P3FULL2_MASK_JOINT = "11111111111111111111100001111110"      # P3FULL2_PIN.env (cand-1212-arms3c)
 
 using Enzyme, Reactant, Printf
 using Oceananigans.Simulations: AutomaticDifferentiation
@@ -20,20 +19,19 @@ using Oceananigans.Fields: interior
 using Oceananigans: prognostic_fields
 include("case.jl")
 include("objective.jl")
-include("p3_tables.jl")
 include("compile_options.jl")
 
-# P3 coordinates: every coordinate the registry enables in its joint mode (joint fall-speed scale,
-# not the four amplitudes; the activation-threshold gate held). The fall-law exponents and transition
-# diameters change the rain tables, which `cost` regenerates on the device (p3_tables.jl).
-const P3_ENABLED = findall(p3t_enabled_mask(:joint))
-join(Int.(p3t_enabled_mask(:joint))) == P3FULL2_MASK_JOINT || error("P3 joint mask differs from P3FULL2_PIN.env")
+# Calibrate warm-rain formation, collection, breakup, evaporation, and size distributions.
+# Fall-speed, ice, and aerosol-activation parameters remain at their baseline values.
+# The stock rain tables are constructed once; no table regeneration enters the gradient.
+const P3_ENABLED = findall(p3t_enabled_mask(:warm_rain))
+p3t_assert_mask(p3t_enabled_mask(:warm_rain))
 
 """
     cost(x, s, θ, simulation, initial, frozen)
 
 Run the case from `initial` with forcing increments `x` (T, q, w, ug, vg on every level and
-time knot), SST knot increments `s` and P3 log-multipliers `θ` on the enabled coordinates, and
+time knot), SST knot increments `s` and warm-rain P3 log-multipliers `θ`, and
 return the trajectory loss. `frozen` holds the reference values and the observation targets.
 """
 function cost(x, s, θ, simulation, initial, frozen)
@@ -49,11 +47,7 @@ function cost(x, s, θ, simulation, initial, frozen)
         view(data, 1, 1, frozen.interior_z, :) .+= increment
     end
     h.sst .= frozen.references.sst .+ s
-    view(h.multipliers, frozen.p3_enabled) .= exp.(θ)
-    law = h.multipliers[frozen.fall_law]
-    # p3f2_law reads single traced elements; they lower to device dynamic slices, but Reactant's scalar-indexing
-    # assertion fires at trace time (verified standalone: runtime-repro/table-ad-v2, job 30065).
-    view(h.multipliers, P3T_N + 1:P3T_LEAF_N) .= CUDA.@allowscalar rain_table_increments(law, frozen.rain_quadrature)
+    p3t_set_warm_rain!(h.multipliers, θ, frozen.p3_enabled)
 
     for (field, value) in zip(prognostic_fields(model), initial)
         parent(field) .= value
@@ -79,6 +73,7 @@ end
 
 function main(input, nx, budget; state_file = WINDOW_STATE_128, state_sha256 = WINDOW_STATE_128_SHA256)
     println("JL_OPT_LEVEL=", Base.JLOptions().opt_level)
+    println("P3_CONTROLS warm_rain ", join((P3T_NAMES[i] for i in P3_ENABLED), ", "))
     case = build_case_on_device(input; nx, state_file, state_sha256)
     Δt = case.config["dt"]
     objective = freeze_objective(case; Δt)
@@ -91,8 +86,7 @@ function main(input, nx, budget; state_file = WINDOW_STATE_128, state_sha256 = W
     Nz = length(case.z)
     Nt = size(parent(case.handles.series.T), 4)
     frozen = (; references = case.references, targets = objective.targets, radar_targets = objective.radar_targets,
-                shape = (Nz, Nt), interior_z = 6:Nz + 5, Δt, t0 = case.t0, p3_enabled = P3_ENABLED,
-                fall_law = collect(P3F2_LAW_IDX), rain_quadrature = rain_table_quadrature())
+                shape = (Nz, Nt), interior_z = 6:Nz + 5, Δt, t0 = case.t0, p3_enabled = P3_ENABLED)
 
     x = Reactant.to_rarray(zeros(length(CONTROL_FIELDS) * Nz * Nt))
     s = Reactant.to_rarray(zeros(length(case.handles.sst)))

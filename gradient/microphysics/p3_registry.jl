@@ -63,7 +63,24 @@ end
 const P3T_I_JOINT = p3t_index("rain_fall_speed_scale")
 const P3T_I_AMPLITUDES = [P3F2_LAW_IDX[1], P3F2_LAW_IDX[2], P3F2_LAW_IDX[3], P3F2_LAW_IDX[10]]
 const P3T_I_GATE = p3t_index("activation_supersaturation_threshold")
+
+# Warm-rain calibration excludes fall speeds, their air-density correction, aerosol
+# activation, and ice parameters. Cloud size/shape parameters remain active because
+# they enter warm-rain formation. Sedimentation still responds to the evolving state.
+const P3T_WARM_RAIN_NAMES = (
+    "autoconversion_coefficient", "accretion_coefficient",
+    "rain_self_collection_coefficient", "rain_breakup_diameter_threshold",
+    "rain_breakup_coefficient", "initial_rain_drop_mass",
+    "minimum_rain_slope", "maximum_rain_slope",
+    "maximum_mean_droplet_diameter", "minimum_mean_droplet_diameter",
+    "rain_ventilation_constant_coefficient", "rain_ventilation_reynolds_coefficient",
+    "cloud_relative_dispersion_number_coefficient", "cloud_relative_dispersion_intercept",
+    "autoconversion_exponent_cloud", "autoconversion_exponent_droplet", "accretion_exponent",
+)
+all(name -> p3t_index(name) > 0, P3T_WARM_RAIN_NAMES) || error("registry lacks a warm-rain parameter")
+
 function p3t_enabled_mask(mode::Symbol = :joint)
+    mode === :warm_rain && return [name in P3T_WARM_RAIN_NAMES for name in P3T_NAMES]
     mode in (:joint, :individual) || error("fall-amplitude mode must be :joint or :individual")
     m = trues(P3T_N); m[P3T_I_GATE] = false
     mode === :joint ? (m[P3T_I_AMPLITUDES] .= false) : (m[P3T_I_JOINT] = false)
@@ -96,3 +113,19 @@ function p3t_assert_training_step(theta_old, theta_new, mask)
     return p3t_check_bounds2(exp.(theta_new))
 end
 p3t_masked_gradient(g, mask) = (p3t_assert_mask(mask); g .* mask)
+
+"""
+    p3t_set_warm_rain!(leaf, theta, enabled)
+
+Set the enabled warm-rain log-multipliers, restoring every other multiplier to its
+baseline and every rain-table increment to zero. `enabled` is the index list from
+`p3t_enabled_mask(:warm_rain)`. Array writes stay on the leaf's device.
+"""
+function p3t_set_warm_rain!(leaf, theta, enabled)
+    length(leaf) == P3T_LEAF_N || throw(DimensionMismatch("P3 leaf length"))
+    length(theta) == length(enabled) || throw(DimensionMismatch("warm-rain control count"))
+    fill!(view(leaf, 1:P3T_N), 1)
+    fill!(view(leaf, P3T_N + 1:P3T_LEAF_N), 0)
+    view(leaf, enabled) .= exp.(theta)
+    return nothing
+end

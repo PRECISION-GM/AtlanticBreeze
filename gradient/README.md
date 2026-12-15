@@ -1,7 +1,7 @@
 # Trajectory gradients
 
-[`gradient.jl`](gradient.jl) is the current ENA gradient entry point, published from
-the frozen `atl-gradient-r24` experiment. It builds the case, runs the simulation,
+[`gradient.jl`](gradient.jl) is the current ENA gradient entry point, derived from
+the frozen `atl-gradient-r24` experiment with warm-rain-only P3 controls. It builds the case, runs the simulation,
 computes the trajectory loss, and calls `Enzyme.gradient(ReverseWithPrimal, ...)`
 inside `Reactant.@compile`. The simulation uses Reactant's automatic
 `Binomial` checkpointing. There is no application-managed adjoint tape or replay loop.
@@ -15,6 +15,17 @@ prognostic aerosol, P3, and ecCKD with the continued column. The default window 
 90 minutes from the supplied cloudy initial state, plus the radar sampling tail.
 Initial-state and frozen observation-target derivatives are excluded.
 
+P3 calibration currently uses the 17 coordinates in
+`P3T_WARM_RAIN_NAMES` in [`microphysics/p3_registry.jl`](microphysics/p3_registry.jl):
+warm-rain formation, collection, breakup, evaporation, and cloud/rain size distributions.
+Fall-speed scales, exponents, transition diameters, plateau velocity, and the
+air-density correction stay at their baseline values. Ice and aerosol-activation
+parameters also stay fixed. The sedimentation process still operates and responds
+to the evolving particle distributions; its parameter values are not calibrated.
+Stock rain tables are constructed once, and `cost` no longer regenerates tables
+or differentiates their construction. Every cost call resets inactive multipliers
+and table increments, so a previous candidate cannot change the fixed values.
+
 ## Source dependencies
 
 | File | Purpose |
@@ -22,19 +33,22 @@ Initial-state and frozen observation-target derivatives are excluded.
 | `gradient.jl` | Cost, gradient, compilation, and entry point |
 | `case.jl` | Model construction, forcing inputs, SST interpolation, and solar position |
 | `objective.jl` | Device records and the seven-block trajectory objective |
-| `p3_tables.jl` | Differentiable rain-table regeneration inside the cost |
+| `p3_tables.jl` | Earlier fall-law calibration helper; not included by the current driver |
 | `microphysics/` | P3 parameter registry, traced wrappers, and fall-law helpers |
 | `observations/` | Observation reader, frozen targets, and pure loss functions |
 | `radar/`, `radar_batched.jl` | Radar operator and batched device implementation |
 | `compile_options.jl` | Shared Oceananigans compiler options plus `while_deadresult` exclusion |
 | `test_small.jl` | Bounded gradient/finite-difference and profiling diagnostic |
 | `preflight_options.jl` | Small compiler-option diagnostic |
+| `check_warm_rain.jl` | CPU checks of the warm-rain mask, fixed values, and candidate reset |
 
 All application source includes are in this repository. The Breeze package's
 `examples/lasso_ena/LassoENA.jl` is also imported; use the pinned Breeze checkout.
-`provenance.json` records original and published file hashes. Publication changes
-only the source import locations, optional data-path overrides, and a usage comment;
-the numerical function bodies are unchanged from r24.
+`provenance.json` retains the original r24 publication hashes and records the
+subsequent warm-rain control restriction separately. The original publication
+changed only imports, optional data paths, and a usage comment. The present
+revision changes the calibration coordinates and removes table regeneration;
+it retains the trajectory objective and the model's baseline parameter values.
 
 ## Environment and execution
 
@@ -93,19 +107,20 @@ The initial-state SHA256 checks remain unchanged. The positional input directory
 must contain `interval.toml`, `faces.csv`, `initial.csv`, and `forcing.csv`.
 Neither external data nor package/compiler binaries are included in this source publication.
 
-## Validation status at publication
+## Validation status
 
 Publication checks: all 16 Julia source files passed parsing with Julia 1.12.7
 `-O0` on a CPU compute node (job 30700); all 15 local source includes resolve;
 the 19 copied source/environment files match their recorded hashes. This check
 did not rerun a simulation or establish gradient correctness.
 
-This is experimental source, not a validated calibration result. The latest
-completed r23 620-step, nx8 tests produced finite gradients but disagreed with
-finite differences by many orders of magnitude. They used only the
-`while_deadresult` exclusion; the full r24 Oceananigans option test is separate.
-The small r24 compiler-option preflight passed. No validated full128 trajectory
-gradient is claimed.
+This is experimental source, not a validated calibration result. The completed
+r23 and r24 620-step, nx8 tests produced finite gradients but disagreed with finite
+differences by many orders of magnitude. Those tests included fall-law controls.
+The warm-rain-only revision still requires a matched model/gradient check;
+its compile-time benefit has not been measured. `check_warm_rain.jl` checks only
+parameter selection, resetting fixed values, and syntax. No validated full128
+trajectory gradient is claimed.
 
 Runtime profiling also found small device-to-host readbacks inside compiled
 execution (620 in the 620-step forward range). Their source is unresolved. Thus

@@ -117,10 +117,10 @@ did not rerun a simulation or establish gradient correctness.
 This is experimental source, not a validated calibration result. The completed
 r23 and r24 620-step, nx8 tests produced finite gradients but disagreed with finite
 differences by many orders of magnitude. Those tests included fall-law controls.
-The warm-rain-only revision still requires a matched model/gradient check;
-its compile-time benefit has not been measured. `check_warm_rain.jl` checks only
-parameter selection, resetting fixed values, and syntax. No validated full128
-trajectory gradient is claimed.
+The warm-rain-only revision passed all 16 parameter-selection/reset checks and
+parsing of the four affected source files with Julia 1.12.7 `-O0` on a CPU compute
+node (job 30745). It still requires a matched model/gradient check; its compile-time
+benefit has not been measured. No validated full128 trajectory gradient is claimed.
 
 Runtime profiling also found small device-to-host readbacks inside compiled
 execution (620 in the 620-step forward range). Their source is unresolved. Thus

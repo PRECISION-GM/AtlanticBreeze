@@ -131,7 +131,17 @@
       "aerosol activation"
     ],
     "changes": "Restrict P3 coordinates; reset inactive multipliers and table increments each cost call; remove rain-table regeneration from the compiled cost. Forcing, SST and trajectory objective unchanged.",
-    "validation": "CPU control/reset/syntax check pending; no new model or gradient result.",
+    "validation": {
+      "cpu_job": 30745,
+      "scheduler_state": "COMPLETED",
+      "exit_code": "0:0",
+      "elapsed_seconds": 27,
+      "julia": "1.12.7",
+      "optimization_level": 0,
+      "checks_passed": 16,
+      "source_files_parsed": 4,
+      "scope": "Warm-rain mask, inactive-value resets, bounds, and syntax. No model or gradient compilation/execution; no measured speedup."
+    },
     "files": [
       {
         "path": "gradient/gradient.jl",
@@ -155,7 +165,7 @@
       },
       {
         "path": "gradient/README.md",
-        "sha256": "b589ace7d25b7f70633095071b242bf744f75e28669bf21f459524bfe8616785"
+        "sha256": "3306b4f7d1f86fb468a1c2088ca5a82b29c6de78597bd8dcf667fb1bd5e418f3"
       }
     ]
   }

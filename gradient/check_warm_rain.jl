@@ -38,7 +38,7 @@ Base.JLOptions().opt_level == 0 || error("run this check with -O0")
     @test_throws DimensionMismatch p3t_set_warm_rain!(leaf, theta[1:end-1], enabled)
 end
 
-for file in ("gradient.jl", "case.jl", "test_small.jl", "microphysics/p3_registry.jl")
+for file in ("gradient.jl", "cost.jl", "case.jl", "test_small.jl", "microphysics/p3_registry.jl")
     Meta.parseall(read(joinpath(@__DIR__, file), String); filename = file)
     println("PARSE_OK ", file)
 end

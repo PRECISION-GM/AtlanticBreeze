@@ -5,6 +5,9 @@ the frozen `atl-gradient-r24` experiment with warm-rain-only P3 controls. It bui
 computes the trajectory loss, and calls `Enzyme.gradient(ReverseWithPrimal, ...)`
 inside `Reactant.@compile`. The simulation uses Reactant's automatic
 `Binomial` checkpointing. There is no application-managed adjoint tape or replay loop.
+The entry point is a plain Julia script: running it executes the setup, compilation,
+and gradient calculation directly. `cost.jl` holds the shared definitions used by
+the entry point and small-case diagnostic; loading those definitions does not run a case.
 
 The controls are the complete height/time arrays for temperature and moisture
 forcing, large-scale vertical velocity, and geostrophic winds; the SST time knots;
@@ -30,7 +33,8 @@ and table increments, so a previous candidate cannot change the fixed values.
 
 | File | Purpose |
 | --- | --- |
-| `gradient.jl` | Cost, gradient, compilation, and entry point |
+| `gradient.jl` | Executable setup, compilation, and gradient calculation |
+| `cost.jl` | Shared cost and gradient definitions; no execution on include |
 | `case.jl` | Model construction, forcing inputs, SST interpolation, and solar position |
 | `objective.jl` | Device records and the seven-block trajectory objective |
 | `p3_tables.jl` | Earlier fall-law calibration helper; not included by the current driver |
@@ -83,8 +87,8 @@ export REACTANT_TINY_CACHE=1 REACTANT_TINY_HOST=1 REACTANT_DEDUPE_RAISED=1
 export XLA_REACTANT_GPU_PREALLOCATE=false
 export XLA_FLAGS=--xla_disable_hlo_passes=multi_output_fusion
 julia +1.12.7 -O0 --startup-file=no --project="$U/env" \
-  -e 'include(joinpath(ENV["ATLANTIC_COMPILER_ROOT"], "assert_lib.jl")); include(ARGS[1]); main(ARGS[2], 128, 12)' \
-  /path/to/AtlanticBreeze/gradient/gradient.jl /path/to/interval-v2
+  -L "$ATLANTIC_COMPILER_ROOT/assert_lib.jl" \
+  /path/to/AtlanticBreeze/gradient/gradient.jl /path/to/interval-v2 128 12
 ```
 
 The library assertion retains the experiment's loaded-library provenance check.

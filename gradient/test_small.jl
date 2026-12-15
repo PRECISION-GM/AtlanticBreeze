@@ -4,7 +4,7 @@
 #
 #   julia +1.12.7 -O0 --project=<env> test_small.jl <input> <nx> <minutes> <checkpoint budget>
 
-include("gradient.jl")
+include("cost.jl")
 using Printf, CUDA
 using Dates
 # Flush after every stage print and stamp it (the log is block-buffered when redirected).

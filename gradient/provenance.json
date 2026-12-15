@@ -168,5 +168,33 @@
         "sha256": "3306b4f7d1f86fb468a1c2088ca5a82b29c6de78597bd8dcf667fb1bd5e418f3"
       }
     ]
+  },
+  "plain_script_revision": {
+    "parent_main_commit": "44065036ee0278ecaaa31683dd4d51a832511f05",
+    "changes": "Move shared definitions verbatim into cost.jl; make gradient.jl a top-level executable script; update small diagnostic include and direct launch command. No main wrapper or PROGRAM_FILE guard.",
+    "shared_definitions_sha256": "4c027c4540b4e99968a0fd5d26b18c763ff141cc05278c1729a5107bca953a6b",
+    "validation": "Shared definitions preserved verbatim; compute-node preflight and compile pending.",
+    "files": [
+      {
+        "path": "gradient/gradient.jl",
+        "sha256": "5116fde21a425926e6b1a8b143a1ba2bd646b63c20ad5d82a221bfb77c5d5853"
+      },
+      {
+        "path": "gradient/cost.jl",
+        "sha256": "97424f0c2223a8a5bbb2250c304b919778eafd854a8ce7d677db42103dcf9974"
+      },
+      {
+        "path": "gradient/test_small.jl",
+        "sha256": "4715d9afd3fd6de22f7f49f9baa589e244a2c8285e7b426973b1c29083638d99"
+      },
+      {
+        "path": "gradient/check_warm_rain.jl",
+        "sha256": "8784bf7d88feca2bc8f1c449c3620391f6f17e68f83b3375133ab5c5d9592f1e"
+      },
+      {
+        "path": "gradient/README.md",
+        "sha256": "6be87f7d8f6316ba48de0cf7f77638625a2ff13011236bf6cf93c7defc07f39d"
+      }
+    ]
   }
 }

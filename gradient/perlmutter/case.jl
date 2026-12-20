@@ -1,0 +1,178 @@
+# The 128×128×155 ENA case on Reactant, with the current case's physics (cand-1212-p3full2/scripts/model.jl):
+# aer1 prognostic aerosol, P3, ecCKD radiation every 30 s with the continued column above the LES top,
+# WENO5 momentum and scalars, no explicit closure, Δt = 1 s, a moving sun. Differences from that file, all for
+# tracing: the SST host callback is a device interpolation; the solar position is Breeze's
+# DiurnalSolarPosition (clock-based; ApparentSolarPosition builds a DateTime from the clock and does not trace)
+# with the ENA latitude, the March 4 declination and the local solar noon; the gas-optics lookup is
+# FixedBinarySearch (the default binary search is a data-dependent loop Enzyme cannot reverse).
+# Everything the controls change is reachable from the simulation passed to `cost`:
+#   - the forcing time series (the objects the model's forcing holds),
+#   - the SST knots and the surface-temperature field (held by the bulk fluxes and radiation),
+#   - the P3 multiplier leaf (held by the traced P3 wrappers in the microphysics),
+# and a `CaseState` callback (simulation.callbacks[:case]) holds the handles to them plus the
+# per-step model records, so no compiled code reads a global.
+
+using Breeze, Oceananigans, Reactant, CUDA
+import NumericalRadiation
+using Oceananigans.Architectures: ReactantState
+using Oceananigans.BoundaryConditions: fill_halo_regions!
+using Dates
+using DelimitedFiles, Serialization, TOML
+import SHA
+using Oceananigans: prognostic_fields
+
+include(joinpath(@__DIR__, "..", "..", "cases", "ena", "ENA.jl"))
+include(joinpath(P3FULL2_SCRIPTS, "p3_traced.jl"))     # traced P3 wrappers around one device multiplier leaf
+
+read_csv(path) = readdlm(path, ',', Float64; skipstart = 1)
+
+# Forcing columns of forcing.csv under calibration.
+const CONTROL_FIELDS = (T = 3, q = 4, w = 5, ug = 6, vg = 7)
+
+"""
+    build_case(input; nx, architecture = ReactantState())
+
+Build the model once, outside any compiled function. Returns the model, the handles the
+controls write to, and their reference values.
+"""
+function build_case(input; nx, state_file = nothing, state_sha256 = nothing, dx = 100.0, window = 5400.0, architecture = ReactantState())
+    config = TOML.parsefile(joinpath(input, "interval.toml"))
+    Oceananigans.defaults.FloatType = Float32
+    faces = vec(readdlm(joinpath(input, "faces.csv"), ',', Float64))
+    initial = read_csv(joinpath(input, "initial.csv"))
+    forcing_data = read_csv(joinpath(input, "forcing.csv"))
+    z = initial[:, 1]
+    times = Float32.(unique(forcing_data[:, 1]))
+    columns(c) = [forcing_data[forcing_data[:, 1] .== t, c] for t in times]
+
+    grid = RectilinearGrid(architecture, Float32; size = (nx, nx, length(z)), x = (0, nx * dx),
+                           y = (0, nx * dx), z = faces, halo = (5, 5, 5),
+                           topology = (Periodic, Periodic, Bounded))
+    constants = Breeze.ThermodynamicConstants(Float32)
+    profiles = ENA.sounding_profiles(initial)
+    reference = ENA.sounding_reference_state(grid, profiles, constants)
+    pressure = Array(interior(reference.pressure, 1, 1, :))
+    density = Array(interior(reference.density, 1, 1, :))
+
+    aerosol = ENA.lasso_aerosol(; setting = :aer1, reference_density = density[1], maximum_supersaturation = 0.003)
+    stock_microphysics = P3Microphysics(Float32; cloud = ENA.CloudDroplets(Float32; number_concentration = 75e6), aerosol)
+    # Fixed fall law: use the stock tables without regenerating candidate increments.
+    multipliers = Reactant.to_rarray(vcat(ones(Float32, P3T_N), zeros(Float32, 3 * P3F2_NT)))
+    microphysics = p3t_wrap(stock_microphysics, multipliers)
+
+    series = map(c -> ENA.profile_time_series(grid, times, columns(c)), CONTROL_FIELDS)
+    reference_series = map(s -> copy(parent(s)), series)
+    thermo = ENA.large_scale_thermodynamic_forcings(series.T, series.q; microphysics, thermodynamic_constants = constants,
+                                                  moisture_name = :qᵛ, moisture_basis = :mass_fraction)
+    geostrophic = ENA.time_varying_geostrophic_forcings(series.ug, series.vg)
+    subsidence = ENA.LargeScaleVerticalAdvection(series.w)
+    sponge = ENA.SAMSponge(; damping_depth_fraction = 0.2)
+    forcing = Dict{Symbol, Tuple}(:u => (geostrophic.u, subsidence, sponge), :v => (geostrophic.v, subsidence, sponge),
+                                  :w => (sponge,), :E => (thermo.E,), :θ => (subsidence,))
+    for name in ENA.specific_prognostic_names(microphysics)
+        forcing[name] = (subsidence,)
+    end
+    forcing[:qᵛ] = (thermo.qᵛ, subsidence)
+
+    sst_knots = Float32[first(c) for c in columns(8)]
+    surface_temperature = Field{Center, Center, Nothing}(grid)
+    set!(surface_temperature, sst_knots[1])
+    surface_density = ENA.sam_surface_interface_density(pressure, z, constants.gravitational_acceleration)
+    boundary_conditions = ENA.sam_ocean_surface_flux_boundary_conditions(grid, surface_temperature; moisture_name = :qᵛ,
+                                                                       microphysics, thermodynamic_constants = constants,
+                                                                       surface_density)
+    radiation = RadiativeTransferModel(grid, EcCKDOptics(; clouds = CloudScatteringTables(),
+                                                         lookup_search = NumericalRadiation.FixedBinarySearch()),
+                                       constants;
+                                       surface_temperature, surface_albedo = 0.07f0, surface_emissivity = 0.95f0,
+                                       background_atmosphere = BackgroundAtmosphere(CO₂ = 405e-6, CH₄ = 1.85e-6, N₂O = 330e-9),
+                                       solar_position = ena_solar_position(DateTime(config["epoch"])),
+                                       schedule = IterationInterval(round(Int, 30 / config["dt"])),
+                                       liquid_effective_radius = ConstantRadiusParticles(14e-6),
+                                       ice_effective_radius = ConstantRadiusParticles(30e-6),
+                                       overlying_atmosphere = OverlyingAtmosphereColumn(Float32; top = 65e3, layers = 40))
+
+    model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference), formulation = :LiquidIcePotentialTemperature,
+                            microphysics, radiation, forcing = ENA.compact_forcing(forcing), boundary_conditions,
+                            thermodynamic_constants = constants, coriolis = FPlane(f = 9.19626f-5),
+                            closure = nothing, momentum_advection = WENO(order = 5),
+                            scalar_advection = ENA.scalar_advection_schemes(5, microphysics, :qᵛ))
+
+    set!(model; ENA.initial_fields(grid, profiles, pressure)...)
+
+    # Full forecasts start from the sounding. The short diagnostic uses a saved cloudy state.
+    t0 = 0.0
+    if !isnothing(state_file)
+        bytes2hex(open(SHA.sha256, state_file)) == state_sha256 || error("window state $state_file: sha256 differs from $state_sha256")
+        saved = deserialize(state_file)
+        for (name, field) in pairs(prognostic_fields(model))
+            size(saved.fields[String(name)]) == size(interior(field)) ||
+                error("window state field $name has size $(size(saved.fields[String(name)])), model has $(size(interior(field)))")
+        end
+        for (name, field) in pairs(prognostic_fields(model))
+            interior(field) .= Reactant.to_rarray(Float32.(saved.fields[String(name)]))
+        end
+        t0 = Float64(saved.time)
+    end
+    model.clock.time = typeof(model.clock.time)(t0)
+
+    handles = (; series, multipliers, surface_temperature,
+                 sst = Reactant.to_rarray(copy(sst_knots)), times = Reactant.to_rarray(times))
+    references = (; series = reference_series, sst = Reactant.to_rarray(sst_knots))
+    return (; model, config, z, faces, pressure, handles, references, stock_microphysics, t0, window, dx)
+end
+
+"""
+    build_case_on_device(input; kwargs...)
+
+Build the case as the authorized harness does on ReactantState (block_chain_setup.jl `make`): with
+scalar indexing allowed during construction (one-off host setup of forcings such as the SAM sponge),
+on a task with a 512 MiB stack.
+"""
+function build_case_on_device(input; kwargs...)
+    task = Task(() -> CUDA.@allowscalar(build_case(input; kwargs...)), 512 * 1024^2)
+    schedule(task)
+    return fetch(task)
+end
+
+"""
+    update_surface_temperature!(handles, time)
+
+Linear interpolation of the SST knots at `time` into the surface-temperature field. Device only.
+"""
+# Traced SST knot reads (sst[i]) lower to dynamic slices; allow them past Reactant's trace-time scalar assert.
+update_surface_temperature!(handles, time) = CUDA.@allowscalar _update_surface_temperature!(handles, time)
+
+function _update_surface_temperature!(handles, time)
+    t = handles.times
+    sst = handles.sst
+    T = sst[1]
+    for i in 1:length(t)-1
+        w = clamp((time - t[i]) / (t[i+1] - t[i]), 0, 1)
+        T = ifelse(time >= t[i], sst[i] + w * (sst[i+1] - sst[i]), T)
+    end
+    fill!(handles.surface_temperature, T)
+    fill_halo_regions!(handles.surface_temperature)
+    return nothing
+end
+
+const ENA_LONGITUDE = -28.0257
+const ENA_LATITUDE = 39.0916
+
+"""
+    ena_solar_position(epoch)
+
+Breeze's clock-based `DiurnalSolarPosition` at the ENA site: declination and equation of time
+for the epoch date (NOAA low-precision formulas), and local solar noon in model seconds after
+`epoch`. Over the 12 h run the declination changes by about 0.2°, which this holds fixed.
+"""
+function ena_solar_position(epoch)
+    γ = 2π / 365 * (Dates.dayofyear(epoch) - 1)
+    declination = rad2deg(0.006918 - 0.399912cos(γ) + 0.070257sin(γ) - 0.006758cos(2γ) + 0.000907sin(2γ) -
+                          0.002697cos(3γ) + 0.00148sin(3γ))
+    equation_of_time = 229.18 * (0.000075 + 0.001868cos(γ) - 0.032077sin(γ) - 0.014615cos(2γ) - 0.040849sin(2γ))  # minutes
+    noon_utc_minutes = 720 - 4ENA_LONGITUDE - equation_of_time
+    epoch_utc_minutes = 60Dates.hour(epoch) + Dates.minute(epoch)
+    return DiurnalSolarPosition(Float32; latitude = ENA_LATITUDE, declination, day_length = 86400.0,
+                                noon_offset = 60 * (noon_utc_minutes - epoch_utc_minutes))
+end

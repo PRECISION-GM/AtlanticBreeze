@@ -1,0 +1,2 @@
+# Tabs at the end of a row encode empty fields in the parameter registry.
+p3_registry.tsv whitespace=-blank-at-eol

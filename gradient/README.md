@@ -1,5 +1,9 @@
 # Trajectory gradients
 
+For the mixed-precision 128² experiments on Perlmutter, see the
+[gradient, calibration drivers and Slurm launcher](perlmutter/README.md).
+They use a separate pinned Julia environment.
+
 [`atlantic_breeze_gradient_test.jl`](atlantic_breeze_gradient_test.jl) is the current ENA gradient entry point, derived from
 the frozen `atl-gradient-r24` experiment with warm-rain-only P3 controls. It builds the case, runs the simulation,
 computes the trajectory loss, and calls `Enzyme.gradient(ReverseWithPrimal, ...)`

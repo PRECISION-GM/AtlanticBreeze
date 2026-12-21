@@ -297,7 +297,7 @@ end
 # The stock tables must have the layout the increments assume (200 nodes on log10 lambda 2.5..5.5).
 function p3f2_check_tables(r)
     for t in (r.velocity_number, r.velocity_mass, r.evaporation)
-        (length(t.table) == P3F2_NT && Float64.(t.range[1]) == P3F2_LOG_LAMBDA && Float64(t.inverse_Δ[1]) ≈ (P3F2_NT - 1) / (P3F2_LOG_LAMBDA[2] - P3F2_LOG_LAMBDA[1])) ||
+        (length(t.table) == P3F2_NT && Float64.(t.range[1]) == P3F2_LOG_LAMBDA && isapprox(Float64(t.inverse_Δ[1]), (P3F2_NT - 1) / (P3F2_LOG_LAMBDA[2] - P3F2_LOG_LAMBDA[1]); rtol = sqrt(eps(typeof(t.inverse_Δ[1]))))) ||
             error("FAIL-CLOSED: stock rain table layout $(length(t.table)) $(t.range) differs from the regenerated-increment layout")
     end
     return true

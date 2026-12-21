@@ -158,6 +158,7 @@ measurements["dt_s"] = Δt
 measurements["time_steps"] = round(Int, (case.window + last(RADAR_OFFSETS)) / Δt)
 measurements["forcing_knots"] = Nknots
 measurements["microphysics"] = ATL_MICROPHYSICS
+measurements["float_type"] = string(ATL_FT)
 measurements["p3_controls"] = ATL_P3 ? [P3T_NAMES[i] for i in P3_ENABLED] : String[]
 print_compile_options()
 save_measurements()

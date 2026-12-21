@@ -140,6 +140,12 @@ commits are local test branches, so the P3 source hashes differ and the runs set
 activation multipliers are refused as controls if other code reads them. Reactant 0.2.314 and 0.2.318
 (Reactant_jll 0.0.457) both compile and run this case.
 
+The model runs in single precision by default (`ATLANTIC_FLOAT_TYPE=Float32`): grid, fields,
+tendencies, radiation and P3. The controls, observation operators, records and loss stay in
+Float64, and the clock time stays Float64. `ATLANTIC_FLOAT_TYPE=Float64` reproduces the earlier
+runs. The restored state is stored in Float64 and converted when it is loaded. Float32 gradients
+have not yet been compared with Float64 or with finite differences.
+
 Diagnostic switches, all off by default:
 
 | Setting | Effect |

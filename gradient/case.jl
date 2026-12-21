@@ -33,6 +33,12 @@ ATL_MICROPHYSICS in ("p3", "one_moment") || error("ATLANTIC_MICROPHYSICS=$(ATL_M
 const ATL_P3 = ATL_MICROPHYSICS == "p3"
 ATL_P3 || @eval using CloudMicrophysics
 
+# ATLANTIC_FLOAT_TYPE sets the model's floating-point type: the grid, prognostic and diagnostic fields, tendencies,
+# radiation and P3 (Float32 by default, Float64 for the earlier runs). The controls, the observation operators
+# and the loss stay in Float64; their values are converted where they meet the model (forcing series, SST
+# field, P3 multiplier leaf, records).
+const ATL_FT = Dict("Float32" => Float32, "Float64" => Float64)[get(ENV, "ATLANTIC_FLOAT_TYPE", "Float32")]
+
 read_csv(path) = readdlm(path, ',', Float64; skipstart = 1)
 
 # Forcing columns of forcing.csv under calibration.
@@ -46,7 +52,7 @@ controls write to, and their reference values.
 """
 function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 5400.0, architecture = ReactantState())
     config = TOML.parsefile(joinpath(input, "interval.toml"))
-    Oceananigans.defaults.FloatType = Float64
+    Oceananigans.defaults.FloatType = ATL_FT
     faces = vec(readdlm(joinpath(input, "faces.csv"), ',', Float64))
     initial = read_csv(joinpath(input, "initial.csv"))
     forcing_data = read_csv(joinpath(input, "forcing.csv"))
@@ -54,10 +60,10 @@ function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 54
     times = unique(forcing_data[:, 1])
     columns(c) = [forcing_data[forcing_data[:, 1] .== t, c] for t in times]
 
-    grid = RectilinearGrid(architecture, Float64; size = (nx, nx, length(z)), x = (0, nx * dx),
+    grid = RectilinearGrid(architecture, ATL_FT; size = (nx, nx, length(z)), x = (0, nx * dx),
                            y = (0, nx * dx), z = faces, halo = (5, 5, 5),
                            topology = (Periodic, Periodic, Bounded))
-    constants = Breeze.ThermodynamicConstants(Float64)
+    constants = Breeze.ThermodynamicConstants(ATL_FT)
     surface_pressure = initial[1, 2] * exp(9.80665 * z[1] / (287.05 * initial[1, 3] * (initial[1, 2] / 1e5)^0.2857))
     profiles = L.SoundingProfiles(z, initial[:, 3], initial[:, 4], initial[:, 5], initial[:, 6], surface_pressure, false)
     reference = L.sounding_reference_state(grid, profiles, constants)
@@ -65,14 +71,14 @@ function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 54
     density = Array(interior(reference.density, 1, 1, :))
 
     # Fixed fall law: use the stock tables without regenerating candidate increments.
-    multipliers = Reactant.to_rarray(vcat(ones(P3T_N), zeros(3 * P3F2_NT)))
+    multipliers = Reactant.to_rarray(vcat(ones(ATL_FT, P3T_N), zeros(ATL_FT, 3 * P3F2_NT)))
     if ATL_P3
         aerosol = L.lasso_aerosol(; setting = :aer1, reference_density = density[1], maximum_supersaturation = 0.003)
         stock_microphysics = P3Microphysics(; cloud = L.CloudDroplets(; number_concentration = 75e6), aerosol)
         microphysics = p3t_wrap(stock_microphysics, multipliers)
     else
         OneMoment = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt).OneMomentCloudMicrophysics
-        stock_microphysics = OneMoment(Float64)
+        stock_microphysics = OneMoment(ATL_FT)
         microphysics = stock_microphysics
     end
 
@@ -106,7 +112,7 @@ function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 54
                                        schedule = IterationInterval(round(Int, 30 / config["dt"])),
                                        liquid_effective_radius = ConstantRadiusParticles(14e-6),
                                        ice_effective_radius = ConstantRadiusParticles(30e-6),
-                                       overlying_atmosphere = OverlyingAtmosphereColumn(Float64; top = 65e3, layers = 40))
+                                       overlying_atmosphere = OverlyingAtmosphereColumn(ATL_FT; top = 65e3, layers = 40))
 
     model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference), formulation = :LiquidIcePotentialTemperature,
                             microphysics, radiation, forcing = L.compact_forcing(forcing), boundary_conditions,
@@ -118,8 +124,10 @@ function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 54
     # initialization: its moisture check calls eps(eltype(grid)), which has no method for a traced grid's
     # TracedRNumber element type (Breeze set_moisture.jl, total_moisture_validation_margin).
     if ATL_P3
-        state = L.initial_state_columns(profiles, z, pressure; constants)
-        state = merge(state, (; T_condensate_free = initial[:, 3] .* (pressure ./ 1e5).^0.2857))
+        # Host columns from the Float64 sounding, with Float64 constants whatever the model's float type.
+        sounding_pressure = Float64.(pressure)
+        state = L.initial_state_columns(profiles, z, sounding_pressure; constants = Breeze.ThermodynamicConstants(Float64))
+        state = merge(state, (; T_condensate_free = initial[:, 3] .* (sounding_pressure ./ 1e5).^0.2857))
         L.set_sounding_initial_state!(model, state; perturbation = L.InitialPerturbation(; seed = 3042016),
                                       moisture_basis = :mass_fraction, initialization = :condensate_free)
     end
@@ -134,7 +142,7 @@ function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 54
             error("window state field $name has size $(size(saved_fields[String(name)])), model has $(size(interior(field)))")
     end
     for (name, field) in pairs(prognostic_fields(model))
-        interior(field) .= Reactant.to_rarray(saved_fields[String(name)])
+        interior(field) .= Reactant.to_rarray(ATL_FT.(saved_fields[String(name)]))   # saved in Float64
     end
     t0 = Float64(saved.time)
     # The clock must already be at t0 when the Simulation is built: it converts stop_time to a step count
@@ -214,6 +222,6 @@ function ena_solar_position(epoch)
     equation_of_time = 229.18 * (0.000075 + 0.001868cos(γ) - 0.032077sin(γ) - 0.014615cos(2γ) - 0.040849sin(2γ))  # minutes
     noon_utc_minutes = 720 - 4ENA_LONGITUDE - equation_of_time
     epoch_utc_minutes = 60Dates.hour(epoch) + Dates.minute(epoch)
-    return DiurnalSolarPosition(Float64; latitude = ENA_LATITUDE, declination, day_length = 86400.0,
+    return DiurnalSolarPosition(ATL_FT; latitude = ENA_LATITUDE, declination, day_length = 86400.0,
                                 noon_offset = 60 * (noon_utc_minutes - epoch_utc_minutes))
 end

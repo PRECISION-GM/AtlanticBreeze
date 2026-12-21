@@ -40,11 +40,12 @@ and table increments, so a previous candidate cannot change the fixed values.
 | `microphysics/` | P3 parameter registry, traced wrappers, and fall-law helpers |
 | `observations/` | Observation reader, frozen targets, and pure loss functions |
 | `radar/`, `radar_batched.jl` | Radar operator and batched device implementation |
-| `compile_options.jl` | Shared Oceananigans compiler options plus `while_deadresult` exclusion |
+| `compile_options.jl` | Oceananigans' compiler options (bf8acf7); `while_deadresult` exclusion is opt-in |
 | `gradient_checks.jl` | Optional coordinate finite differences after timing |
 | `prepare_resolution_states.jl` | Initial states for the fixed-domain compile benchmark |
 | `preflight_options.jl` | Small compiler-option diagnostic |
 | `check_warm_rain.jl` | CPU checks of the warm-rain mask, fixed values, and candidate reset |
+| `p3_tendency_jacobian.jl` | Per-cell Jacobian of P3's tendencies at the restored state; locates non-finite derivatives |
 
 All application source includes are in this repository. The Breeze package's
 `examples/lasso_ena/LassoENA.jl` is also imported; use the pinned Breeze checkout.
@@ -113,6 +114,47 @@ process with the same compiler options. Full IR dumps and nsys profiling are
 disabled during timing. The old dump-heavy r24 timings are therefore not an
 isolated compiler-version comparison.
 
+Compile options now default to Oceananigans' `reactant_compile_options` at
+CliMA/Oceananigans.jl `bf8acf7` (`ATL_PASS_SET=oa`): raise, raise-first, sync, all
+optimization passes, and six excluded patterns. The helper is called when the loaded
+Oceananigans provides it (0.119 or later) and its list is checked against the copy in
+`compile_options.jl`. The r24 set with `while_deadresult` remains `ATL_PASS_SET=oa+deadresult`;
+the resolution benchmark sets it explicitly, so its timings remain comparable.
+
+Set `ATLANTIC_COMPILE_PROFILE_DIR` to compile under Reactant's host profiler
+(`Reactant.Profiler.profile_compile_timings`, Reactant 0.2.314 or later). Each compile
+writes an XSpace trace to `<dir>/cost_compile` or `<dir>/gradient_compile` and records
+total, Julia-tracing, MLIR-pass, and XLA-compile microseconds in the timing TOML.
+Profiled compile timings are diagnostics, not benchmark timings.
+
+The target stock release is Reactant 0.2.314 (2026-12-12). No released Breeze admits it:
+Breeze main allows Reactant 0.2.268-0.2.274 and 0.2.278, and the pinned `ded92c9` adds 0.2.299.
+Breeze PR #1332 (`glw/relax-reactant-compat`) widens this to 0.2, but lacks
+`examples/lasso_ena` and four P3 sources pinned by `microphysics/p3_traced.jl`.
+Runs since 2026-12-16 use Breeze PR #1354 (the three SSP RK3 stages as one traced loop) on top of
+PR #1332 and `examples/lasso_ena` from `ded92c9`, plus a `safe_divide` change that treats denominators
+below `sqrt(floatmin)` as zero. Without it, P3's rain-evaporation number rate divides by subnormal rain
+mass near the model top and its derivative is NaN, which made every gradient non-finite. These Breeze
+commits are local test branches, so the P3 source hashes differ and the runs set
+`ATLANTIC_ALLOW_P3_SOURCE_DRIFT=true`; the wiring is then checked by statement, not by file hash, and
+activation multipliers are refused as controls if other code reads them. Reactant 0.2.314 and 0.2.318
+(Reactant_jll 0.0.457) both compile and run this case.
+
+Diagnostic switches, all off by default:
+
+| Setting | Effect |
+| --- | --- |
+| checkpoint budget `0` | No checkpointing: every step is stored (memory diagnostic for short windows) |
+| `ATLANTIC_MICROPHYSICS=one_moment` | Breeze's warm one-moment scheme with fixed aerosol instead of P3; no P3 controls or radar terms |
+| `ATLANTIC_PRIMAL_ONLY=true` | Stop after compiling the cost |
+| `ATLANTIC_UNOPTIMIZED_HLO_DIR` | Write the traced, unoptimized MLIR of cost and gradient, then stop |
+| `ATLANTIC_MLIR_DUMP_DIR` | Dump MLIR before and after each Reactant pass pipeline |
+| `ATL_DISABLE_PASS_GROUPS` | Comma-separated Reactant pass groups to disable, e.g. `pad_optimization,concat_to_batch,licm_optimization` |
+
+The gradient now passes fresh shadows (`Enzyme.make_zero`) into the compiled program, as in
+Oceananigans' `test/reactant/simulation_gradients.jl`, instead of building them while tracing.
+The timing TOML also records non-finite gradient entries by control field, knot and level.
+
 `ATLANTIC_TIMING_FILE` selects the TOML timing output. Compile timings are saved
 before execution so an execution OOM does not erase a completed compile result.
 A finite gradient or a completed timing is not a gradient-validation claim.
@@ -152,6 +194,14 @@ execution (620 in the 620-step forward range). Their source is unresolved. Thus
 the requirement of no CPU/GPU transfer during stepping has **not** been met, even
 though application-managed checkpoint/replay code has been removed. These known
 issues are retained explicitly rather than hidden by the source publication.
+
+With the Breeze changes above and the real inputs, the 16² case over 90 minutes (Binomial12,
+Reactant 0.2.314) gives a finite gradient, J = 19.2294. Coordinate finite differences agree to
+0.3-0.8 % for moisture forcing, 0.6 % for SST and 0.1-0.5 % for autoconversion; temperature
+forcing agrees to 2.5-3.5 %, where the finite differences themselves are noisy. Peak device memory
+is 5.0 GB and does not depend on the number of steps. It grows with the horizontal grid, about
+19 MB per column (125 KB per grid cell): 32² peaks at 19.9 GB, and 64² and 128² exceed a 32 GB GPU (69.6 GiB and
+267.5 GiB requested). No 128² gradient has run.
 
 The renamed, self-contained driver passed 16/16 warm-rain checks and all six
 source parse checks on Julia 1.13.5 with `-O0` (CPU job 30750). The isolated

@@ -15,7 +15,11 @@ const P3F2_PINNED_SHA = Dict(
 let dir = joinpath(dirname(pathof(Breeze)), "Microphysics", "PredictedParticleProperties")
     for (f, want) in P3F2_PINNED_SHA
         got = bytes2hex(open(SHA.sha256, joinpath(dir, f)))
-        got == want || error("FAIL-CLOSED: pinned P3 source $f has sha256 $got, the phase-2 wiring was derived from $want")
+        got == want && continue
+        message = "pinned P3 source $f has sha256 $got, the phase-2 wiring was derived from $want"
+        # Engineering runs on other Breeze checkouts only: the wiring is unverified there.
+        get(ENV, "ATLANTIC_ALLOW_P3_SOURCE_DRIFT", "false") == "true" || error("FAIL-CLOSED: ", message)
+        println("P3_SOURCE_DRIFT ", message)
     end
 end
 const P3TracedScheme = PPP.PredictedParticlePropertiesMicrophysics{<:Any, <:Any, <:Any, <:Any, <:TracedProcessRate}
@@ -113,14 +117,34 @@ end
     return (; mass = result.qcnuc, number = result.ncnuc)
 end
 # No other pinned method reads the three fields (checked at load: the only readers are aerosol_activation_rate and a
-# zero(...) of the timescale type).
-let dir = joinpath(dirname(pathof(Breeze)), "Microphysics", "PredictedParticleProperties"), hits = String[]
+# zero(...) of the timescale type). P3F2_ACTIVATION_READERS_PINNED is false only when ATLANTIC_ALLOW_P3_SOURCE_DRIFT
+# admits other readers; the driver then refuses any control set that perturbs an activation multiplier.
+const P3F2_ACTIVATION_READERS_PINNED = let dir = joinpath(dirname(pathof(Breeze)), "Microphysics", "PredictedParticleProperties"), hits = String[], readers = String[]
     for f in readdir(dir; join = true), (n, l) in enumerate(eachline(f))
-        occursin(r"aerosol\.(activated_droplet_radius|activation_supersaturation_threshold|activation_timescale)", l) &&
+        if occursin(r"aerosol\.(activated_droplet_radius|activation_supersaturation_threshold|activation_timescale)", l)
             push!(hits, "$(basename(f)):$n")
+            push!(readers, "$(basename(f)): $(strip(l))")
+        end
     end
-    sort(hits) == ["aerosol_activation.jl:298", "aerosol_activation.jl:341", "aerosol_activation.jl:342", "aerosol_activation.jl:343"] ||
+    pinned_lines = sort(hits) == ["aerosol_activation.jl:298", "aerosol_activation.jl:341", "aerosol_activation.jl:342", "aerosol_activation.jl:343"]
+    # With ATLANTIC_ALLOW_P3_SOURCE_DRIFT, accept the same four reader statements at other line numbers.
+    same_readers = sort(readers) == sort(["aerosol_activation.jl: N_total = zero(aerosol.activation_timescale)",
+                                          "aerosol_activation.jl: ℂᶠᵒʳᵐ₂ = aerosol.activated_droplet_radius",
+                                          "aerosol_activation.jl: ℂᶠᵒʳᵐ₃ = aerosol.activation_supersaturation_threshold",
+                                          "aerosol_activation.jl: ℂᶠᵒʳᵐ₄ = aerosol.activation_timescale"])
+    drift_allowed = get(ENV, "ATLANTIC_ALLOW_P3_SOURCE_DRIFT", "false") == "true"
+    # ATLANTIC_PRIMAL_ONLY compiles the cost at baseline multipliers only: other readers do not change that primal,
+    # but they would bypass the traced multipliers in a gradient, so the run stops before compiling one.
+    primal_only = get(ENV, "ATLANTIC_PRIMAL_ONLY", "false") == "true"
+    if pinned_lines || (drift_allowed && same_readers)
+        pinned_lines || println("P3_SOURCE_DRIFT AerosolActivation readers moved to $hits; statements unchanged")
+        true
+    elseif primal_only || drift_allowed
+        println("P3_SOURCE_DRIFT unexpected readers of the AerosolActivation fields (activation multipliers must stay fixed): ", readers)
+        false
+    else
         error("FAIL-CLOSED: unexpected readers of the AerosolActivation fields: $hits")
+    end
 end
 
 # =====================================================================================================================
@@ -330,7 +354,7 @@ end
 @inline PPP.tendency_ρqʳ(rates::PPP.P3ProcessRates, ρ, t::TracedProcessRate) = PPP.tendency_ρqʳ(rates, ρ, getfield(t, :base))
 @inline PPP.tendency_ρqʷⁱ(rates::PPP.P3ProcessRates, ρ, t::TracedProcessRate) = PPP.tendency_ρqʷⁱ(rates, ρ, getfield(t, :base))
 # Fail-closed audit over EVERY method of the module whose signature mentions ProcessRate anywhere (unions included).
-let known = Set((P3T_FORWARD_FIRST..., :p3_vapor_excess_tendency_fields, :write_vapor_excess_diagnostic!, :add_vapor_excess_tendency!,
+let known = Set((P3T_FORWARD_FIRST..., :p3_vapor_excess_tendency_fields, :write_vapor_excess_diagnostic!, :add_vapor_excess_tendency!, :stage_vapor_excess_tendency,
         :summary, :show, :ProcessRate, :NumericalFloors, :convert, :tendency_ρqʳ, :tendency_ρqʷⁱ)), found = Set{Symbol}()
     for n in names(PPP; all = true)
         isdefined(PPP, n) || continue

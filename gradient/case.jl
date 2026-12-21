@@ -25,6 +25,14 @@ include(joinpath(pkgdir(Breeze), "examples", "lasso_ena", "LassoENA.jl"))
 const L = LassoENA
 include(joinpath(P3FULL2_SCRIPTS, "p3_traced.jl"))     # traced P3 wrappers around one device multiplier leaf
 
+# ATLANTIC_MICROPHYSICS selects the scheme: "p3" (the case's physics, default) or "one_moment", Breeze's warm
+# non-equilibrium one-moment scheme (cloud liquid ρqᶜˡ and rain ρqʳ from CloudMicrophysics.jl), a diagnostic
+# alternative with fixed (no prognostic) aerosol, no microphysics controls, and no radar terms in the loss.
+const ATL_MICROPHYSICS = get(ENV, "ATLANTIC_MICROPHYSICS", "p3")
+ATL_MICROPHYSICS in ("p3", "one_moment") || error("ATLANTIC_MICROPHYSICS=$(ATL_MICROPHYSICS) is not p3 or one_moment")
+const ATL_P3 = ATL_MICROPHYSICS == "p3"
+ATL_P3 || @eval using CloudMicrophysics
+
 read_csv(path) = readdlm(path, ',', Float64; skipstart = 1)
 
 # Forcing columns of forcing.csv under calibration.
@@ -56,11 +64,17 @@ function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 54
     pressure = Array(interior(reference.pressure, 1, 1, :))
     density = Array(interior(reference.density, 1, 1, :))
 
-    aerosol = L.lasso_aerosol(; setting = :aer1, reference_density = density[1], maximum_supersaturation = 0.003)
-    stock_microphysics = P3Microphysics(; cloud = L.CloudDroplets(; number_concentration = 75e6), aerosol)
     # Fixed fall law: use the stock tables without regenerating candidate increments.
     multipliers = Reactant.to_rarray(vcat(ones(P3T_N), zeros(3 * P3F2_NT)))
-    microphysics = p3t_wrap(stock_microphysics, multipliers)
+    if ATL_P3
+        aerosol = L.lasso_aerosol(; setting = :aer1, reference_density = density[1], maximum_supersaturation = 0.003)
+        stock_microphysics = P3Microphysics(; cloud = L.CloudDroplets(; number_concentration = 75e6), aerosol)
+        microphysics = p3t_wrap(stock_microphysics, multipliers)
+    else
+        OneMoment = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt).OneMomentCloudMicrophysics
+        stock_microphysics = OneMoment(Float64)
+        microphysics = stock_microphysics
+    end
 
     series = map(c -> L.profile_time_series(grid, times, columns(c)), CONTROL_FIELDS)
     reference_series = map(s -> copy(parent(s)), series)
@@ -100,21 +114,27 @@ function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 54
                             closure = nothing, momentum_advection = WENO(order = 5),
                             scalar_advection = L.scalar_advection_schemes(5, microphysics, :qᵛ))
 
-    state = L.initial_state_columns(profiles, z, pressure; constants)
-    state = merge(state, (; T_condensate_free = initial[:, 3] .* (pressure ./ 1e5).^0.2857))
-    L.set_sounding_initial_state!(model, state; perturbation = L.InitialPerturbation(; seed = 3042016),
-                                  moisture_basis = :mass_fraction, initialization = :condensate_free)
+    # The restored window state below overwrites every prognostic field. The one-moment case skips the sounding
+    # initialization: its moisture check calls eps(eltype(grid)), which has no method for a traced grid's
+    # TracedRNumber element type (Breeze set_moisture.jl, total_moisture_validation_margin).
+    if ATL_P3
+        state = L.initial_state_columns(profiles, z, pressure; constants)
+        state = merge(state, (; T_condensate_free = initial[:, 3] .* (pressure ./ 1e5).^0.2857))
+        L.set_sounding_initial_state!(model, state; perturbation = L.InitialPerturbation(; seed = 3042016),
+                                      moisture_basis = :mass_fraction, initialization = :condensate_free)
+    end
 
     # Authorized calibration window: start from the restored post-spin-up state (window_state.jls,
     # sha256 checked by the caller) at its saved time, and run `window` seconds.
     bytes2hex(open(SHA.sha256, state_file)) == state_sha256 || error("window state $state_file: sha256 differs from $state_sha256")
     saved = deserialize(state_file)
+    saved_fields = ATL_P3 ? saved.fields : one_moment_state(saved.fields)
     for (name, field) in pairs(prognostic_fields(model))
-        size(saved.fields[String(name)]) == size(interior(field)) ||
-            error("window state field $name has size $(size(saved.fields[String(name)])), model has $(size(interior(field)))")
+        size(saved_fields[String(name)]) == size(interior(field)) ||
+            error("window state field $name has size $(size(saved_fields[String(name)])), model has $(size(interior(field)))")
     end
     for (name, field) in pairs(prognostic_fields(model))
-        interior(field) .= Reactant.to_rarray(saved.fields[String(name)])
+        interior(field) .= Reactant.to_rarray(saved_fields[String(name)])
     end
     t0 = Float64(saved.time)
     # The clock must already be at t0 when the Simulation is built: it converts stop_time to a step count
@@ -125,6 +145,22 @@ function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 54
                  sst = Reactant.to_rarray(copy(sst_knots)), times = Reactant.to_rarray(times))
     references = (; series = reference_series, sst = Reactant.to_rarray(sst_knots))
     return (; model, config, z, faces, pressure, handles, references, stock_microphysics, t0, window, dx)
+end
+
+"""
+    one_moment_state(fields)
+
+The P3 window state as a one-moment state: cloud liquid is kept, liquid on ice joins rain (the loss already
+counts it as rain), and the P3 number, ice, rime and aerosol fields are dropped. The dropped ice mass is
+reported; the case is warm, so it should be negligible.
+"""
+function one_moment_state(fields)
+    state = copy(fields)
+    state["ρqʳ"] = fields["ρqʳ"] .+ fields["ρqʷⁱ"]
+    ice = sum(fields["ρqⁱ"])
+    condensate = sum(fields["ρqᶜˡ"]) + sum(state["ρqʳ"]) + ice
+    @printf "ONE_MOMENT_STATE dropped ice mass fraction of condensate %.3g\n" ice / max(condensate, eps())
+    return state
 end
 
 """

@@ -4,6 +4,10 @@ Eastern North Atlantic cloud simulations with Breeze, grounded in ARM observatio
 
 The first case is the **March 4, 2016 closed-cell stratocumulus** studied by [Ghate and Cadeddu (2019)](https://doi.org/10.1029/2018JD030141). We collect February 26–March 11 to examine surrounding conditions and select suitable simulation intervals.
 
+The [128² Perlmutter results](reports/perlmutter-128-performance.md) cover forward and gradient
+timings, GPU memory, derivative checks, and six full-forecast calibration trials for March 4.
+These experiments use a seven-term observation loss that differs from the original forward score below.
+
 ## Reading the simulation code
 
 The scripts follow the physical setup used in the Breeze and Oceananigans examples.
@@ -26,8 +30,8 @@ Do not transfer data between CPU and GPU during stepping except for external I/O
 application-managed adjoint checkpoints, tapes, or replay loops. The former manual block-chain
 and staged-reverse drivers have been removed. Their replacement is published in `gradient/`,
 using `run!`, `Enzyme.gradient`, and Reactant automatic checkpointing. Its gradients remain
-experimental: the latest completed small-grid test disagrees with finite differences, and
-profiling found small host readbacks inside compiled execution; both are under investigation.
+experimental. Earlier small-grid tests found discrepancies with finite differences, and
+profiling found small host readbacks inside compiled execution.
 
 ## Keep it small
 

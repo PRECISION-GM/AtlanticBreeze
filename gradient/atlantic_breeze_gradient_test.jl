@@ -239,9 +239,11 @@ save_measurements()
 
 stage("first_execution")
 measurements["cost_first_s"] = @elapsed J = compiled_cost(x, s, θ, simulation, initial, frozen)
+# Save the cost before the gradient executes, so it survives a gradient that runs out of memory.
+measurements["J"] = Float64(J)
+save_measurements()
 arguments = gradient_arguments(x, s, θ, simulation)
 measurements["gradient_first_s"] = @elapsed (J_gradient, gx, gs, gθ) = compiled_gradient(arguments..., initial, frozen)
-measurements["J"] = Float64(J)
 measurements["J_gradient"] = Float64(J_gradient)
 measurements["primal_abs_difference"] = abs(Float64(J) - Float64(J_gradient))
 measurements["finite_gradient"] = all(isfinite, Array(gx)) && all(isfinite, Array(gs)) && all(isfinite, Array(gθ))

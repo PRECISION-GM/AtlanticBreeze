@@ -156,6 +156,7 @@ Diagnostic switches, all off by default:
 | `ATLANTIC_UNOPTIMIZED_HLO_DIR` | Write the traced, unoptimized MLIR of cost and gradient, then stop |
 | `ATLANTIC_MLIR_DUMP_DIR` | Dump MLIR before and after each Reactant pass pipeline |
 | `ATL_DISABLE_PASS_GROUPS` | Comma-separated Reactant pass groups to disable, e.g. `pad_optimization,concat_to_batch,licm_optimization` |
+| `ATL_STRIP` | `none` keeps Julia file and line locations in the HLO and buffer-assignment dumps (default `all`) |
 
 The gradient now passes fresh shadows (`Enzyme.make_zero`) into the compiled program, as in
 Oceananigans' `test/reactant/simulation_gradients.jl`, instead of building them while tracing.

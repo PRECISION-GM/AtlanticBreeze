@@ -181,6 +181,7 @@ measurements["float_type"] = string(ATL_FT)
 measurements["scalar_limiters"] = ATL_SCALAR_LIMITERS
 measurements["radiation"] = ATL_RADIATION
 measurements["rain_fall_floor"] = isempty(ATL_RAIN_FALL_FLOOR) ? "none" : ATL_RAIN_FALL_FLOOR
+measurements["weno_relative_epsilon"] = ATL_WENO_RELATIVE_EPSILON
 measurements["weno_epsilon"] = isempty(ATL_WENO_EPSILON) ? "default" : ATL_WENO_EPSILON
 measurements["p3_controls"] = ATL_P3 ? [P3T_NAMES[i] for i in P3_ENABLED] : String[]
 print_compile_options()

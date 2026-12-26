@@ -55,6 +55,24 @@ if !isempty(ATL_WENO_EPSILON)
     @eval Oceananigans.Advection.zweno_regularization(::WENO{N, $ATL_FT}, τ) where N = oftype(τ, $atl_weno_epsilon)
 end
 
+# ATLANTIC_WENO_RELATIVE_EPSILON=true, a diagnostic for the gradient: the ZWENO regularization ϵ★ = 1e-8 is absolute, so
+# for θ ~ 300 K and number concentrations ~ 1e8 the weights respond to differences near Float32 roundoff, and the
+# tangent of the nearly uniform rows grows exponentially. This divides the differences that set the weights by
+# max(1, |ψ₀|), with ψ₀ the upwind cell value, which makes ϵ★ relative for large fields: the weights become the optimal
+# linear ones where relative differences are well below 1e-4. Fields of magnitude below one are unchanged.
+const ATL_WENO_RELATIVE_EPSILON = get(ENV, "ATLANTIC_WENO_RELATIVE_EPSILON", "false") == "true"
+if ATL_WENO_RELATIVE_EPSILON
+    @eval Oceananigans.Advection @inline function weno_interpolate(i, j, k, grid, scheme::WENO{N, $ATL_FT}, bias, dir, ℓ,
+                                                                   ::DefaultStencil, ψ, args...) where N
+        ψₛ = upwind_stencil(i, j, k, grid, scheme, bias, dir, ℓ, ψ, args...)
+        ψ₀ = weno_anchor(scheme, ψₛ)
+        δ = weno_differences(scheme, ψₛ)
+        σ⁻¹ = one(ψ₀) / max(one(ψ₀), abs(ψ₀))
+        ω = biased_weno_weights(δ .* σ⁻¹, grid, scheme)
+        return weno_reconstruction(scheme, ψ₀, δ, ω)
+    end
+end
+
 # ATLANTIC_RADIATION, a diagnostic for the gradient: "ecckd" (default) is the case's radiation; "none" removes it, so
 # the model has no radiative heating and SST acts only through the bulk surface fluxes; "clear_sky" drops the cloud
 # optics; "night" moves solar noon by 12 h, so the shortwave is zero and only the longwave acts. All but "ecckd"

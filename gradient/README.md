@@ -143,8 +143,8 @@ activation multipliers are refused as controls if other code reads them. Reactan
 The model runs in single precision by default (`ATLANTIC_FLOAT_TYPE=Float32`): grid, fields,
 tendencies, radiation and P3. The controls, observation operators, records and loss stay in
 Float64, and the clock time stays Float64. `ATLANTIC_FLOAT_TYPE=Float64` reproduces the earlier
-runs. The restored state is stored in Float64 and converted when it is loaded. Float32 gradients
-have not yet been compared with Float64 or with finite differences.
+runs. The restored state is stored in Float64 and converted when it is loaded. Float32 P3
+gradients need `ATLANTIC_WENO_RELATIVE_EPSILON=true`: the fixed WENO cutoff amplifies rounding noise.
 
 Diagnostic switches, all off by default:
 
@@ -162,6 +162,7 @@ Diagnostic switches, all off by default:
 | `ATLANTIC_SCALAR_LIMITERS` | `no_condensates` or `none` removes bounds-preserving WENO limiters; changes the model |
 | `ATLANTIC_WENO_EPSILON` | Replace the fixed WENO cutoff 1e-8 with this value; changes the model |
 | `ATLANTIC_RAIN_FALL_FLOOR` | One-moment only: constant rain fall speed below this mixing ratio; changes the model |
+| `ATLANTIC_WENO_RELATIVE_EPSILON=true` | Scale the WENO smoothness cutoff by the size of the advected field instead of using a fixed 1e-8 |
 | `ATLANTIC_UNOPTIMIZED_HLO_DIR` | Write the traced, unoptimized MLIR of cost and gradient, then stop |
 | `ATLANTIC_MLIR_DUMP_DIR` | Dump MLIR before and after each Reactant pass pipeline |
 | `ATL_DISABLE_PASS_GROUPS` | Comma-separated Reactant pass groups to disable, e.g. `pad_optimization,concat_to_batch,licm_optimization` |

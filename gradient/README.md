@@ -162,6 +162,7 @@ Diagnostic switches, all off by default:
 | `ATLANTIC_SCALAR_LIMITERS` | `no_condensates` or `none` removes bounds-preserving WENO limiters; changes the model |
 | `ATLANTIC_WENO_EPSILON` | Replace the fixed WENO cutoff 1e-8 with this value; changes the model |
 | `ATLANTIC_RAIN_FALL_FLOOR` | One-moment only: constant rain fall speed below this mixing ratio; changes the model |
+| `ATLANTIC_RADAR_MAXIMUM_HEIGHT=2500` | Mask radar observations above this height (m); changes the loss; unset keeps all |
 | `ATLANTIC_WENO_RELATIVE_EPSILON=true` | Scale the WENO smoothness cutoff by the size of the advected field instead of using a fixed 1e-8 |
 | `ATLANTIC_UNOPTIMIZED_HLO_DIR` | Write the traced, unoptimized MLIR of cost and gradient, then stop |
 | `ATLANTIC_MLIR_DUMP_DIR` | Dump MLIR before and after each Reactant pass pipeline |

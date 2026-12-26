@@ -36,6 +36,11 @@ const RADAR_DWELL = 2.0                                 # s
 const RADAR_BEAMWIDTH = deg2rad(0.3)
 const RADAR_WAVELENGTH = 8.6e-3                         # m
 
+# ATLANTIC_RADAR_MAXIMUM_HEIGHT (m) masks the radar observations of all range gates centred above it, for isolated echoes
+# where the model has no condensate: there V, W and dBZ respond to traces of cloud water near the operator's −70 dBZ
+# floor. This changes the loss wherever an observation is dropped. Unset keeps every valid observation.
+const ATL_RADAR_MAXIMUM_HEIGHT = parse(Float64, get(ENV, "ATLANTIC_RADAR_MAXIMUM_HEIGHT", "Inf"))
+
 """
     CaseState
 
@@ -74,6 +79,10 @@ function freeze_objective(case; Δt, spec = SpecV21())
     observations = (V = observed(:Vint_ms), W = observed(:Wint_ms), Z_dB = observed(:Z_dBZ))
     masks = map(o -> isfinite.(o) .& after_spinup, observations)
     masks = merge(masks, (; W = masks.W .& (observations.W .>= 0)))
+    below_maximum = radar.z_m[gates] .<= ATL_RADAR_MAXIMUM_HEIGHT
+    dropped = map(m -> count(m .& .!below_maximum), masks)
+    masks = map(m -> m .& below_maximum, masks)
+    println("RADAR_MAXIMUM_HEIGHT ", ATL_RADAR_MAXIMUM_HEIGHT, " m dropped ", dropped, " kept ", map(count, masks))
     values = map(o -> ifelse.(isfinite.(o), o, 0.0), observations)
     table = deserialize(RADAR_TABLE)                                          # approved 512-knot Mie spline
     scattering = merge(table, (; c = collect(table.c)))

@@ -144,7 +144,12 @@ The model runs in single precision by default (`ATLANTIC_FLOAT_TYPE=Float32`): g
 tendencies, radiation and P3. The controls, observation operators, records and loss stay in
 Float64, and the clock time stays Float64. `ATLANTIC_FLOAT_TYPE=Float64` reproduces the earlier
 runs. The restored state is stored in Float64 and converted when it is loaded. Float32 P3
-gradients need `ATLANTIC_WENO_RELATIVE_EPSILON=true`: the fixed WENO cutoff amplifies rounding noise.
+gradients need `ATLANTIC_WENO_RELATIVE_EPSILON=true` (the fixed WENO cutoff amplifies rounding noise)
+and, for SST at 90 minutes, `ATLANTIC_STAGE_ROUNDING=stochastic`. With both, four
+90-minute runs at 16 × 16 (rounding seeds 0-3) give SST gradient norms of 0.212-0.253 (Float64 0.231;
+Float32 with default rounding 0.099) and zonal geostrophic wind norms of 0.182, 0.148, 0.156 and 0.153
+(Float64 0.146). Seed 0's wind gradient is an outlier that its own finite differences (0.118-0.144) do
+not support, so repeat a gradient with another seed before relying on the wind controls.
 
 Diagnostic switches, all off by default:
 
@@ -164,6 +169,8 @@ Diagnostic switches, all off by default:
 | `ATLANTIC_RAIN_FALL_FLOOR` | One-moment only: constant rain fall speed below this mixing ratio; changes the model |
 | `ATLANTIC_RADAR_MAXIMUM_HEIGHT=2500` | Mask radar observations above this height (m); changes the loss; unset keeps all |
 | `ATLANTIC_WENO_RELATIVE_EPSILON=true` | Scale the WENO smoothness cutoff by the size of the advected field instead of using a fixed 1e-8 |
+| `ATLANTIC_STAGE_ROUNDING=stochastic` | Float32 only: round each stage update randomly so tendencies below one ulp per step are kept on average; the default `nearest` drops them |
+| `ATLANTIC_STAGE_ROUNDING_SEED` | Random sequence used by the stochastic stage rounding (default 0) |
 | `ATLANTIC_UNOPTIMIZED_HLO_DIR` | Write the traced, unoptimized MLIR of cost and gradient, then stop |
 | `ATLANTIC_MLIR_DUMP_DIR` | Dump MLIR before and after each Reactant pass pipeline |
 | `ATL_DISABLE_PASS_GROUPS` | Comma-separated Reactant pass groups to disable, e.g. `pad_optimization,concat_to_batch,licm_optimization` |

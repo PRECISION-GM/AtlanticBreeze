@@ -73,6 +73,15 @@ if ATL_WENO_RELATIVE_EPSILON
     end
 end
 
+# ATLANTIC_STAGE_ROUNDING, Float32 only: "nearest" (default) is Breeze's stage update, which drops tendencies below about
+# one ulp per step; "stochastic" rounds each stage update up or down at random so they are kept on average.
+const ATL_STAGE_ROUNDING = get(ENV, "ATLANTIC_STAGE_ROUNDING", "nearest")
+ATL_STAGE_ROUNDING in ("nearest", "stochastic") || error("ATLANTIC_STAGE_ROUNDING=$(ATL_STAGE_ROUNDING) is not nearest or stochastic")
+ATL_STAGE_ROUNDING == "stochastic" && ATL_FT != Float32 && error("ATLANTIC_STAGE_ROUNDING=stochastic needs ATLANTIC_FLOAT_TYPE=Float32")
+# ATLANTIC_STAGE_ROUNDING_SEED (default 0) picks the random sequence of the stochastic rounding.
+const ATL_STAGE_ROUNDING_SEED = parse(UInt32, get(ENV, "ATLANTIC_STAGE_ROUNDING_SEED", "0"))
+include("stage_rounding.jl")
+
 # ATLANTIC_RADIATION, a diagnostic for the gradient: "ecckd" (default) is the case's radiation; "none" removes it, so
 # the model has no radiative heating and SST acts only through the bulk surface fluxes; "clear_sky" drops the cloud
 # optics; "night" moves solar noon by 12 h, so the shortwave is zero and only the longwave acts. All but "ecckd"
@@ -183,6 +192,7 @@ function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 54
     model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference), formulation = :LiquidIcePotentialTemperature,
                             microphysics, radiation, forcing = L.compact_forcing(forcing), boundary_conditions,
                             thermodynamic_constants = constants, coriolis = FPlane(f = 9.19626e-5),
+                            timestepper_kwargs = ATL_STAGE_ROUNDING == "stochastic" ? (; rounding = DifferentiableStochasticRounding(ATL_STAGE_ROUNDING_SEED)) : NamedTuple(),
                             closure = nothing, momentum_advection = WENO(order = 5),
                             scalar_advection = case_scalar_advection(microphysics))
 

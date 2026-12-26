@@ -42,17 +42,23 @@ const ATL_GROUP_FLAGS = let flags = map(g -> Symbol("disable_", g, "_passes"), A
     NamedTuple{Tuple(flags)}(ntuple(_ -> true, length(flags)))
 end
 
+# ATL_STRIP=none keeps Julia file and line locations through to XLA, so HLO and buffer-assignment dumps can be
+# traced back to model code. Reactant strips them by default (strip = :all).
+const ATL_STRIP = Symbol(get(ENV, "ATL_STRIP", "all"))
+ATL_STRIP in (:all, :none) || error("ATL_STRIP=$(ATL_STRIP) is not all or none")
+const ATL_STRIP_FLAGS = ATL_STRIP === :all ? (;) : (; strip = ATL_STRIP)
+
 # Everything lives inside the CompileOptions: when compile_options is given, Reactant ignores the macro-level
 # optimize/raise/sync keywords (OptimizationPasses.jl:499-528, CompileOptions.jl:422).
 const ATL_COMPILE_OPTIONS = if OA_HELPER_PRESENT
     OCEANANIGANS_REACTANT_EXT.disabled_passes == OA_DISABLED_PASSES ||
         error("Oceananigans' disabled_passes differ from the reproduced bf8acf7 list: $(OCEANANIGANS_REACTANT_EXT.disabled_passes)")
     OCEANANIGANS_REACTANT_EXT.reactant_compile_options(; excluded_passes = vcat(ATL_PASS_SETS[ATL_PASS_SET], ATL_ALWAYS_EXCLUDED_PASSES),
-                                                       ATL_GROUP_FLAGS...)
+                                                       ATL_GROUP_FLAGS..., ATL_STRIP_FLAGS...)
 else
     Reactant.CompileOptions(; optimization_passes = true, raise = true, raise_first = true,
                               sync = true, excluded_passes = vcat(ATL_PASS_SETS[ATL_PASS_SET], ATL_ALWAYS_EXCLUDED_PASSES),
-                              ATL_GROUP_FLAGS...)
+                              ATL_GROUP_FLAGS..., ATL_STRIP_FLAGS...)
 end
 
 function print_compile_options(io = stdout)
@@ -62,6 +68,7 @@ function print_compile_options(io = stdout)
     ATL_PASS_SET == "oa" || println(io, "COMPILE_OPTIONS_DIAGNOSTIC_OVERRIDE ATL_PASS_SET=", ATL_PASS_SET)
     isempty(ATL_GROUP_FLAGS) || println(io, "COMPILE_OPTIONS_DISABLED_GROUPS ",
                                         join((string(f, "=", getfield(o, f)) for f in keys(ATL_GROUP_FLAGS)), " "))
+    ATL_STRIP === :all || println(io, "COMPILE_OPTIONS_STRIP ", o.strip)
     oa = Base.find_package("Oceananigans")
     println(io, "OCEANANIGANS path=", oa === nothing ? "none" : dirname(dirname(oa)), " helper_used=", OA_HELPER_PRESENT)
     println(io, "REACTANT version=", pkgversion(Reactant), " while_unroll_threshold=", Reactant.Compiler.WHILE_UNROLL_THRESHOLD[])

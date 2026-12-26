@@ -36,3 +36,52 @@ function check_gradient(compiled_cost, x, s, θ, gx, gs, gθ, case, simulation, 
     end
     return nothing
 end
+
+# ATLANTIC_CHECK_DIRECTIONS: central differences along the gradient itself, one control field at a time, and along the
+# starting-state adjoint when it was computed. The step is chosen from the change it should make in the cost, so the
+# signal stays above the single-precision noise in J (~1e-4) that hides one-entry perturbations. A correct gradient
+# gives FD = AD = |g| in each direction; a spurious component in g makes FD smaller than AD.
+function check_gradient_directions(compiled_cost, x, s, θ, gx, gs, gθ, simulation, initial, dinitial, frozen;
+                                   cost_changes = (0.1, 0.03, 0.01))
+    Nz, Nt = frozen.shape
+    results = Dict{String, Any}()
+
+    function compare(name, g, perturbed_cost)
+        gradient_norm = sqrt(sum(abs2, g))
+        (isfinite(gradient_norm) && gradient_norm > 0) || return nothing
+        direction = g ./ gradient_norm
+        for ΔJ in cost_changes
+            ε = ΔJ / gradient_norm
+            FD = (perturbed_cost(ε .* direction) - perturbed_cost(-ε .* direction)) / 2ε
+            results[name * " dJ=" * string(ΔJ)] = [gradient_norm, FD]
+            @printf "FD_DIRECTION %-8s ΔJ=%.3g ε=%.3g AD=%.6g FD=%.6g FD/AD=%.4f\n" name ΔJ ε gradient_norm FD FD / gradient_norm
+            flush(stdout)
+        end
+        return nothing
+    end
+
+    x₀, s₀, θ₀ = Array(x), Array(s), Array(θ)
+    controls_cost(xp, sp, θp) = Float64(compiled_cost(Reactant.to_rarray(xp), Reactant.to_rarray(sp), Reactant.to_rarray(θp),
+                                                      simulation, initial, frozen))
+    for (i, name) in enumerate(keys(CONTROL_FIELDS))
+        entries = (i - 1) * Nz * Nt + 1:i * Nz * Nt
+        compare(String(name), Array(gx)[entries], δ -> begin
+            xp = copy(x₀)
+            xp[entries] .+= δ
+            controls_cost(xp, s₀, θ₀)
+        end)
+    end
+    compare("sst", Array(gs), δ -> controls_cost(x₀, s₀ .+ δ, θ₀))
+    compare("p3", Array(gθ), δ -> controls_cost(x₀, s₀, θ₀ .+ δ))
+
+    # Condensate is skipped: most cells hold none, so a two-sided step would make it negative.
+    dinitial === nothing && return results
+    for name in (:ρu, :ρv, :ρw, :ρθ, :ρqᵛ)
+        value = Array(initial[name])
+        compare("initial " * String(name), Float64.(Array(dinitial[name])), δ -> begin
+            perturbed = merge(initial, NamedTuple{(name,)}((Reactant.to_rarray(eltype(value).(value .+ δ)),)))
+            Float64(compiled_cost(x, s, θ, simulation, perturbed, frozen))
+        end)
+    end
+    return results
+end

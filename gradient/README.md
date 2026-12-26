@@ -143,8 +143,13 @@ activation multipliers are refused as controls if other code reads them. Reactan
 The model runs in single precision by default (`ATLANTIC_FLOAT_TYPE=Float32`): grid, fields,
 tendencies, radiation and P3. The controls, observation operators, records and loss stay in
 Float64, and the clock time stays Float64. `ATLANTIC_FLOAT_TYPE=Float64` reproduces the earlier
-runs. The restored state is stored in Float64 and converted when it is loaded. Float32 gradients
-have not yet been compared with Float64 or with finite differences.
+runs. The restored state is stored in Float64 and converted when it is loaded. Float32 P3
+gradients need `ATLANTIC_WENO_RELATIVE_EPSILON=true` (the fixed WENO cutoff amplifies rounding noise)
+and, for SST at 90 minutes, `ATLANTIC_STAGE_ROUNDING=stochastic`. With both, four
+90-minute runs at 16 × 16 (rounding seeds 0-3) give SST gradient norms of 0.212-0.253 (Float64 0.231;
+Float32 with default rounding 0.099) and zonal geostrophic wind norms of 0.182, 0.148, 0.156 and 0.153
+(Float64 0.146). Seed 0's wind gradient is an outlier that its own finite differences (0.118-0.144) do
+not support, so repeat a gradient with another seed before relying on the wind controls.
 
 Diagnostic switches, all off by default:
 
@@ -153,9 +158,23 @@ Diagnostic switches, all off by default:
 | checkpoint budget `0` | No checkpointing: every step is stored (memory diagnostic for short windows) |
 | `ATLANTIC_MICROPHYSICS=one_moment` | Breeze's warm one-moment scheme with fixed aerosol instead of P3; no P3 controls or radar terms |
 | `ATLANTIC_PRIMAL_ONLY=true` | Stop after compiling the cost |
+| `ATLANTIC_CHECK_DIRECTIONS=true` | After the gradient: central differences along the gradient, one control field at a time |
+| `ATLANTIC_INITIAL_GRADIENT=true` | Also compile and save the gradient with respect to the starting state |
+| `ATLANTIC_SAVE_FINAL_STATE=<path>` | Run the cost once, save the final state as a window state, then stop |
+| `ATLANTIC_PROBE_INITIAL=<initial_state_gradient.jls>` | Compare cost changes with a saved starting-state gradient, then stop |
+| `ATLANTIC_PROBE_SST=<gradient.jls>` | SST response at several step sizes and perturbed starting states, then stop |
+| `ATLANTIC_RADIATION` | `none`, `clear_sky` or `night` instead of `ecckd`; changes the model |
+| `ATLANTIC_SCALAR_LIMITERS` | `no_condensates` or `none` removes bounds-preserving WENO limiters; changes the model |
+| `ATLANTIC_WENO_EPSILON` | Replace the fixed WENO cutoff 1e-8 with this value; changes the model |
+| `ATLANTIC_RAIN_FALL_FLOOR` | One-moment only: constant rain fall speed below this mixing ratio; changes the model |
+| `ATLANTIC_RADAR_MAXIMUM_HEIGHT=2500` | Mask radar observations above this height (m); changes the loss; unset keeps all |
+| `ATLANTIC_WENO_RELATIVE_EPSILON=true` | Scale the WENO smoothness cutoff by the size of the advected field instead of using a fixed 1e-8 |
+| `ATLANTIC_STAGE_ROUNDING=stochastic` | Float32 only: round each stage update randomly so tendencies below one ulp per step are kept on average; the default `nearest` drops them |
+| `ATLANTIC_STAGE_ROUNDING_SEED` | Random sequence used by the stochastic stage rounding (default 0) |
 | `ATLANTIC_UNOPTIMIZED_HLO_DIR` | Write the traced, unoptimized MLIR of cost and gradient, then stop |
 | `ATLANTIC_MLIR_DUMP_DIR` | Dump MLIR before and after each Reactant pass pipeline |
 | `ATL_DISABLE_PASS_GROUPS` | Comma-separated Reactant pass groups to disable, e.g. `pad_optimization,concat_to_batch,licm_optimization` |
+| `ATL_STRIP` | `none` keeps Julia file and line locations in the HLO and buffer-assignment dumps (default `all`) |
 
 The gradient now passes fresh shadows (`Enzyme.make_zero`) into the compiled program, as in
 Oceananigans' `test/reactant/simulation_gradients.jl`, instead of building them while tracing.

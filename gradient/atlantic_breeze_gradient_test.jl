@@ -91,6 +91,25 @@ end
 gradient_arguments(x, s, θ, simulation) =
     (x, Enzyme.make_zero(x), s, Enzyme.make_zero(s), θ, Enzyme.make_zero(θ), simulation, Enzyme.make_zero(simulation))
 
+# ATLANTIC_INITIAL_GRADIENT also differentiates with respect to the initial prognostic state, a diagnostic for where
+# the adjoint is large when the reverse pass reaches the window start. The calibration controls are unchanged.
+const ATL_INITIAL_GRADIENT = get(ENV, "ATLANTIC_INITIAL_GRADIENT", "false") == "true"
+
+function cost_and_state_gradient(x, dx, s, ds, θ, dθ, simulation, dsimulation, initial, dinitial, frozen)
+    dx .= 0
+    ds .= 0
+    dθ .= 0
+    _, J = Enzyme.autodiff(Enzyme.set_strong_zero(Enzyme.ReverseWithPrimal),
+                           cost, Enzyme.Active,
+                           Enzyme.Duplicated(x, dx),
+                           Enzyme.Duplicated(s, ds),
+                           Enzyme.Duplicated(θ, dθ),
+                           Enzyme.Duplicated(simulation, dsimulation),
+                           Enzyme.Duplicated(initial, dinitial),
+                           Enzyme.Const(frozen))
+    return J, dx, ds, dθ, dinitial
+end
+
 # Case, cloudy initial state, and observation trajectory.
 
 VERSION == v"1.13.5" || error("Use Julia 1.13.5 for this driver")
@@ -159,6 +178,14 @@ measurements["time_steps"] = round(Int, (case.window + last(RADAR_OFFSETS)) / Δ
 measurements["forcing_knots"] = Nknots
 measurements["microphysics"] = ATL_MICROPHYSICS
 measurements["float_type"] = string(ATL_FT)
+measurements["scalar_limiters"] = ATL_SCALAR_LIMITERS
+measurements["radiation"] = ATL_RADIATION
+measurements["rain_fall_floor"] = isempty(ATL_RAIN_FALL_FLOOR) ? "none" : ATL_RAIN_FALL_FLOOR
+measurements["weno_relative_epsilon"] = ATL_WENO_RELATIVE_EPSILON
+measurements["stage_rounding"] = ATL_STAGE_ROUNDING
+measurements["stage_rounding_seed"] = Int(ATL_STAGE_ROUNDING_SEED)
+measurements["radar_maximum_height"] = ATL_RADAR_MAXIMUM_HEIGHT
+measurements["weno_epsilon"] = isempty(ATL_WENO_EPSILON) ? "default" : ATL_WENO_EPSILON
 measurements["p3_controls"] = ATL_P3 ? [P3T_NAMES[i] for i in P3_ENABLED] : String[]
 print_compile_options()
 save_measurements()
@@ -229,11 +256,69 @@ if get(ENV, "ATLANTIC_PRIMAL_ONLY", "false") == "true"
     println("PRIMAL_ONLY ", abspath(result_file))
     exit(0)
 end
+
+# ATLANTIC_SAVE_FINAL_STATE=<path> runs the compiled cost once and writes the final prognostic fields (Float64, in
+# the window-state format build_case reads), then stops: a starting state for diagnostics later in the window.
+final_state_file = get(ENV, "ATLANTIC_SAVE_FINAL_STATE", "")
+if !isempty(final_state_file)
+    stage("save_final_state")
+    measurements["J"] = Float64(compiled_cost(x, s, θ, simulation, initial, frozen))
+    fields = Dict(String(name) => Float64.(Array(interior(field))) for (name, field) in pairs(prognostic_fields(case.model)))
+    serialize(final_state_file, (; time = Float64(Reactant.to_number(case.model.clock.time)), fields))
+    measurements["final_state"] = abspath(final_state_file)
+    measurements["final_state_sha256"] = bytes2hex(open(SHA.sha256, final_state_file))
+    measurements["complete"] = true
+    save_measurements()
+    println("FINAL_STATE ", abspath(final_state_file), " ", measurements["final_state_sha256"])
+    exit(0)
+end
+
+# ATLANTIC_PROBE_INITIAL compares cost changes with a saved starting-state adjoint and stops before the gradient compile.
+probe_adjoint_file = get(ENV, "ATLANTIC_PROBE_INITIAL", "")
+if !isempty(probe_adjoint_file)
+    stage("probe_initial_state")
+    include("initial_state_probe.jl")
+    probe_initial_state(compiled_cost, x, s, θ, simulation, initial, frozen, probe_adjoint_file)
+    measurements["complete"] = true
+    save_measurements()
+    exit(0)
+end
+
+# ATLANTIC_PROBE_SST compares SST responses across step sizes and perturbed starting states, and also stops there.
+probe_sst_file = get(ENV, "ATLANTIC_PROBE_SST", "")
+if !isempty(probe_sst_file)
+    stage("probe_sst")
+    include("sst_probe.jl")
+    probe_sst(compiled_cost, x, s, θ, simulation, initial, frozen, probe_sst_file, joinpath(dirname(abspath(result_file)), "sst_probe.jls"))
+    measurements["complete"] = true
+    save_measurements()
+    exit(0)
+end
+
 stage("compile_gradient")
 measurements["gradient_compile_s"] = @elapsed compiled_gradient = profiled_compile("gradient_compile") do
     @compile compile_options = ATL_COMPILE_OPTIONS cost_and_gradient(gradient_arguments(x, s, θ, simulation)..., initial, frozen)
 end
 save_measurements()
+
+if ATL_INITIAL_GRADIENT
+    stage("initial_state_gradient")
+    measurements["initial_gradient_compile_s"] = @elapsed compiled_state_gradient =
+        @compile compile_options = ATL_COMPILE_OPTIONS cost_and_state_gradient(gradient_arguments(x, s, θ, simulation)...,
+                                                                               initial, Enzyme.make_zero(initial), frozen)
+    _, _, _, _, initial_adjoint = compiled_state_gradient(gradient_arguments(x, s, θ, simulation)...,
+                                                          initial, Enzyme.make_zero(initial), frozen)
+    # Interior cells only (halo 5); halo entries are overwritten by halo fills, so their adjoint is zero.
+    adjoint_fields = Dict(String(name) => Float64.(Array(a)[6:end-5, 6:end-5, 6:end-5]) for (name, a) in pairs(initial_adjoint))
+    state_fields = Dict(String(name) => Float64.(Array(a)[6:end-5, 6:end-5, 6:end-5]) for (name, a) in pairs(initial))
+    initial_gradient_file = joinpath(dirname(abspath(result_file)), "initial_state_gradient.jls")
+    serialize(initial_gradient_file, (; t0 = case.t0, adjoint = adjoint_fields, state = state_fields, z = case.z))
+    measurements["initial_gradient_file"] = initial_gradient_file
+    measurements["initial_gradient_norm_by_field"] = Dict(name => sqrt(sum(abs2, a)) for (name, a) in adjoint_fields)
+    measurements["initial_gradient_nonfinite_by_field"] = Dict(name => count(!isfinite, a) for (name, a) in adjoint_fields)
+    measurements["initial_gradient_max_level_by_field"] = Dict(name => Tuple(argmax(abs.(a)))[3] for (name, a) in adjoint_fields)
+    save_measurements()
+end
 
 # sync=true in ATL_COMPILE_OPTIONS waits for execution; readbacks below are result I/O.
 
@@ -255,6 +340,13 @@ measurements["forcing_gradient_nonfinite_by_field"] = Dict(String(name) => count
                                                            for (i, name) in enumerate(keys(CONTROL_FIELDS)))
 measurements["forcing_gradient_nonfinite_by_knot"] = [count(!isfinite, forcing_gradient[:, n, :]) for n in 1:Nknots]
 measurements["forcing_gradient_nonfinite_by_level"] = [count(!isfinite, forcing_gradient[k, :, :]) for k in 1:Nz]
+measurements["forcing_gradient_max_by_field"] = Dict(String(name) => maximum(abs, forcing_gradient[:, :, i])
+                                                     for (i, name) in enumerate(keys(CONTROL_FIELDS)))
+measurements["forcing_gradient_max_by_level"] = [maximum(abs, forcing_gradient[k, :, :]) for k in 1:Nz]
+# The whole gradient, for entry-by-entry comparisons between runs.
+gradient_file = joinpath(dirname(abspath(result_file)), "gradient.jls")
+serialize(gradient_file, (; forcing = forcing_gradient, sst = Array(gs), p3 = Array(gθ), controls = keys(CONTROL_FIELDS), z = case.z))
+measurements["gradient_file"] = gradient_file
 measurements["sst_gradient"] = Array(gs)
 measurements["p3_gradient"] = Array(gθ)
 save_measurements()
@@ -280,4 +372,11 @@ println("RESULT ", abspath(result_file))
 if get(ENV, "ATLANTIC_CHECK_GRADIENT", "false") == "true"
     include("gradient_checks.jl")
     check_gradient(compiled_cost, x, s, θ, gx, gs, gθ, case, simulation, initial, frozen)
+end
+
+if get(ENV, "ATLANTIC_CHECK_DIRECTIONS", "false") == "true"
+    include("gradient_checks.jl")
+    measurements["directional_checks"] = check_gradient_directions(compiled_cost, x, s, θ, gx, gs, gθ, simulation, initial,
+                                                                   ATL_INITIAL_GRADIENT ? initial_adjoint : nothing, frozen)
+    save_measurements()
 end

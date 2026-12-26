@@ -39,6 +39,53 @@ ATL_P3 || @eval using CloudMicrophysics
 # field, P3 multiplier leaf, records).
 const ATL_FT = Dict("Float32" => Float32, "Float64" => Float64)[get(ENV, "ATLANTIC_FLOAT_TYPE", "Float32")]
 
+# ATLANTIC_SCALAR_LIMITERS, a diagnostic for the gradient: "all" (default) keeps the case's bounds-preserving WENO on
+# vapor, condensate masses and moments; "no_condensates" uses plain WENO for the condensate masses; "none" uses plain
+# WENO for every scalar. The default is the case's physics; the others change the model.
+const ATL_SCALAR_LIMITERS = get(ENV, "ATLANTIC_SCALAR_LIMITERS", "all")
+ATL_SCALAR_LIMITERS in ("all", "no_condensates", "none") || error("ATLANTIC_SCALAR_LIMITERS=$(ATL_SCALAR_LIMITERS) is not all, no_condensates or none")
+
+# ATLANTIC_WENO_EPSILON, a diagnostic for the gradient: replaces the ZWENO regularization ϵ★ (Oceananigans' absolute
+# 1e-8, raised for Float32 schemes only when τ is huge) for every WENO scheme. A large ϵ★ makes the weights nearly the
+# optimal linear ones wherever the smoothness indicators are small, so the tangent linear loses the weight derivatives;
+# the bounds-preserving limiter still keeps vapor and condensate within bounds. Unset keeps the case's WENO.
+const ATL_WENO_EPSILON = get(ENV, "ATLANTIC_WENO_EPSILON", "")
+if !isempty(ATL_WENO_EPSILON)
+    const atl_weno_epsilon = parse(Float64, ATL_WENO_EPSILON)
+    @eval Oceananigans.Advection.zweno_regularization(::WENO{N, $ATL_FT}, τ) where N = oftype(τ, $atl_weno_epsilon)
+end
+
+# ATLANTIC_RADIATION, a diagnostic for the gradient: "ecckd" (default) is the case's radiation; "none" removes it, so
+# the model has no radiative heating and SST acts only through the bulk surface fluxes; "clear_sky" drops the cloud
+# optics; "night" moves solar noon by 12 h, so the shortwave is zero and only the longwave acts. All but "ecckd"
+# change the model.
+const ATL_RADIATION = get(ENV, "ATLANTIC_RADIATION", "ecckd")
+ATL_RADIATION in ("ecckd", "none", "clear_sky", "night") ||
+    error("ATLANTIC_RADIATION=$(ATL_RADIATION) is not ecckd, none, clear_sky or night")
+
+# ATLANTIC_RAIN_FALL_FLOOR, a diagnostic for the gradient: the one-moment rain fall speed v ∝ qʳ^(1/8) has a slope that
+# grows as qʳ^(-7/8) toward rain-free air. A value (kg/kg) evaluates the fall speed at max(qʳ, floor), so it is constant,
+# with zero slope, below the floor. This changes the model wherever qʳ < floor. Unset keeps the scheme's fall speed.
+const ATL_RAIN_FALL_FLOOR = get(ENV, "ATLANTIC_RAIN_FALL_FLOOR", "")
+if !isempty(ATL_RAIN_FALL_FLOOR)
+    ATL_P3 && error("ATLANTIC_RAIN_FALL_FLOOR applies only to ATLANTIC_MICROPHYSICS=one_moment")
+    const atl_rain_fall_floor = parse(Float64, ATL_RAIN_FALL_FLOOR)
+    @eval @inline function CloudMicrophysics.Microphysics1M.terminal_velocity(rain::CloudMicrophysics.Parameters.Rain,
+                                                                              velocity::CloudMicrophysics.Parameters.Blk1MVelTypeRain,
+                                                                              ρ, q)
+        qᶠ = max(q, convert(typeof(q), $atl_rain_fall_floor))
+        v₀ = CloudMicrophysics.Microphysics1M.get_v0(velocity, ρ)
+        λ⁻¹ = CloudMicrophysics.Microphysics1M.lambda_inverse(rain.pdf, rain.mass, qᶠ, ρ)
+        return CloudMicrophysics.Microphysics1M.terminal_velocity(rain, velocity, ρ, qᶠ, v₀, λ⁻¹)
+    end
+end
+
+function case_scalar_advection(microphysics)
+    schemes = L.scalar_advection_schemes(5, microphysics, :qᵛ; bounded_condensates = ATL_SCALAR_LIMITERS == "all")
+    ATL_SCALAR_LIMITERS == "none" || return schemes
+    return map(_ -> WENO(order = 5), schemes)
+end
+
 read_csv(path) = readdlm(path, ',', Float64; skipstart = 1)
 
 # Forcing columns of forcing.csv under calibration.
@@ -103,7 +150,7 @@ function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 54
     boundary_conditions = L.sam_ocean_surface_flux_boundary_conditions(grid, surface_temperature; moisture_name = :qᵛ,
                                                                        microphysics, thermodynamic_constants = constants,
                                                                        surface_density)
-    radiation = RadiativeTransferModel(grid, EcCKDOptics(; clouds = CloudScatteringTables(),
+    radiation = RadiativeTransferModel(grid, EcCKDOptics(; clouds = ATL_RADIATION == "clear_sky" ? nothing : CloudScatteringTables(),
                                                          lookup_search = NumericalRadiation.FixedBinarySearch()),
                                        constants;
                                        surface_temperature, surface_albedo = 0.07, surface_emissivity = 0.95,
@@ -113,12 +160,13 @@ function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 54
                                        liquid_effective_radius = ConstantRadiusParticles(14e-6),
                                        ice_effective_radius = ConstantRadiusParticles(30e-6),
                                        overlying_atmosphere = OverlyingAtmosphereColumn(ATL_FT; top = 65e3, layers = 40))
+    radiation = ATL_RADIATION == "none" ? nothing : radiation
 
     model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference), formulation = :LiquidIcePotentialTemperature,
                             microphysics, radiation, forcing = L.compact_forcing(forcing), boundary_conditions,
                             thermodynamic_constants = constants, coriolis = FPlane(f = 9.19626e-5),
                             closure = nothing, momentum_advection = WENO(order = 5),
-                            scalar_advection = L.scalar_advection_schemes(5, microphysics, :qᵛ))
+                            scalar_advection = case_scalar_advection(microphysics))
 
     # The restored window state below overwrites every prognostic field. The one-moment case skips the sounding
     # initialization: its moisture check calls eps(eltype(grid)), which has no method for a traced grid's
@@ -160,9 +208,10 @@ end
 
 The P3 window state as a one-moment state: cloud liquid is kept, liquid on ice joins rain (the loss already
 counts it as rain), and the P3 number, ice, rime and aerosol fields are dropped. The dropped ice mass is
-reported; the case is warm, so it should be negligible.
+reported; the case is warm, so it should be negligible. A state saved by the one-moment case is returned as it is.
 """
 function one_moment_state(fields)
+    haskey(fields, "ρqʷⁱ") || return fields
     state = copy(fields)
     state["ρqʳ"] = fields["ρqʳ"] .+ fields["ρqʷⁱ"]
     ice = sum(fields["ρqⁱ"])
@@ -223,5 +272,5 @@ function ena_solar_position(epoch)
     noon_utc_minutes = 720 - 4ENA_LONGITUDE - equation_of_time
     epoch_utc_minutes = 60Dates.hour(epoch) + Dates.minute(epoch)
     return DiurnalSolarPosition(ATL_FT; latitude = ENA_LATITUDE, declination, day_length = 86400.0,
-                                noon_offset = 60 * (noon_utc_minutes - epoch_utc_minutes))
+                                noon_offset = 60 * (noon_utc_minutes - epoch_utc_minutes) + (ATL_RADIATION == "night" ? 43200 : 0))
 end

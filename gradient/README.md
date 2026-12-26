@@ -153,6 +153,15 @@ Diagnostic switches, all off by default:
 | checkpoint budget `0` | No checkpointing: every step is stored (memory diagnostic for short windows) |
 | `ATLANTIC_MICROPHYSICS=one_moment` | Breeze's warm one-moment scheme with fixed aerosol instead of P3; no P3 controls or radar terms |
 | `ATLANTIC_PRIMAL_ONLY=true` | Stop after compiling the cost |
+| `ATLANTIC_CHECK_DIRECTIONS=true` | After the gradient: central differences along the gradient, one control field at a time |
+| `ATLANTIC_INITIAL_GRADIENT=true` | Also compile and save the gradient with respect to the starting state |
+| `ATLANTIC_SAVE_FINAL_STATE=<path>` | Run the cost once, save the final state as a window state, then stop |
+| `ATLANTIC_PROBE_INITIAL=<initial_state_gradient.jls>` | Compare cost changes with a saved starting-state gradient, then stop |
+| `ATLANTIC_PROBE_SST=<gradient.jls>` | SST response at several step sizes and perturbed starting states, then stop |
+| `ATLANTIC_RADIATION` | `none`, `clear_sky` or `night` instead of `ecckd`; changes the model |
+| `ATLANTIC_SCALAR_LIMITERS` | `no_condensates` or `none` removes bounds-preserving WENO limiters; changes the model |
+| `ATLANTIC_WENO_EPSILON` | Replace the fixed WENO cutoff 1e-8 with this value; changes the model |
+| `ATLANTIC_RAIN_FALL_FLOOR` | One-moment only: constant rain fall speed below this mixing ratio; changes the model |
 | `ATLANTIC_UNOPTIMIZED_HLO_DIR` | Write the traced, unoptimized MLIR of cost and gradient, then stop |
 | `ATLANTIC_MLIR_DUMP_DIR` | Dump MLIR before and after each Reactant pass pipeline |
 | `ATL_DISABLE_PASS_GROUPS` | Comma-separated Reactant pass groups to disable, e.g. `pad_optimization,concat_to_batch,licm_optimization` |

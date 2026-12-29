@@ -41,6 +41,11 @@ const RADAR_WAVELENGTH = 8.6e-3                         # m
 # floor. This changes the loss wherever an observation is dropped. Unset keeps every valid observation.
 const ATL_RADAR_MAXIMUM_HEIGHT = parse(Float64, get(ENV, "ATLANTIC_RADAR_MAXIMUM_HEIGHT", "Inf"))
 
+# ATLANTIC_OBJECTIVE_PROTOCOL sets which 30 min averages of the water, geometry and PWV observations are used: "strict"
+# (default) needs 95 % of the minutes and no gap over 2 min, "pilot60" needs 60 % of the minutes. This changes the loss.
+const OBJECTIVE_PROTOCOL = Symbol(get(ENV, "ATLANTIC_OBJECTIVE_PROTOCOL", "strict"))
+OBJECTIVE_PROTOCOL in (:strict, :pilot60) || error("ATLANTIC_OBJECTIVE_PROTOCOL=$OBJECTIVE_PROTOCOL is not strict or pilot60")
+
 """
     CaseState
 

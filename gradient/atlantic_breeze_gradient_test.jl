@@ -152,7 +152,8 @@ measurements["build_s"] = @elapsed case = build_case_on_device(input; nx, dx,
 epoch = DateTime(case.config["epoch"])
 model_start_h = Dates.hour(epoch) + Dates.minute(epoch) / 60 + case.t0 / 3600
 spec = minutes < 90 ? SpecV21(; width_h = min(5, minutes / 2) / 60, spinup_end_h = min(SpecV21().spinup_end_h, model_start_h)) :
-       SpecV21()
+       SpecV21(; protocol = OBJECTIVE_PROTOCOL)
+measurements["objective_protocol"] = string(OBJECTIVE_PROTOCOL)
 measurements["objective_setup_s"] = @elapsed objective = freeze_objective(case; Δt, spec)
 ρ = reshape(Array(interior(case.model.dynamics.reference_state.density, 1, 1, :)), 1, 1, :)
 cloud = Array(interior(case.model.microphysical_fields.ρqᶜˡ)) ./ ρ

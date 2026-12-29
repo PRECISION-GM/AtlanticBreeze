@@ -371,9 +371,11 @@ measurements["sst_gradient"] = Array(gs)
 measurements["p3_gradient"] = Array(gθ)
 save_measurements()
 
+# ATLANTIC_WARM_REPEATS (default 3) is the number of timed repeats; 0 skips them.
+warm_repeats = parse(Int, get(ENV, "ATLANTIC_WARM_REPEATS", "3"))
 stage("warm_execution")
-measurements["cost_warm_s"] = [(@elapsed compiled_cost(x, s, θ, simulation, initial, frozen)) for _ in 1:3]
-measurements["gradient_warm_s"] = map(1:3) do _
+measurements["cost_warm_s"] = [(@elapsed compiled_cost(x, s, θ, simulation, initial, frozen)) for _ in 1:warm_repeats]
+measurements["gradient_warm_s"] = map(1:warm_repeats) do _
     arguments = gradient_arguments(x, s, θ, simulation)
     @elapsed compiled_gradient(arguments..., initial, frozen)
 end

@@ -305,6 +305,16 @@ if !isempty(probe_sst_file)
     exit(0)
 end
 
+# ATLANTIC_CALIBRATION=p3, forcing, joint or evaluate fits the controls, or runs saved ones forward, then stops.
+calibration_mode = get(ENV, "ATLANTIC_CALIBRATION", "")
+if !isempty(calibration_mode)
+    include("calibrate.jl")
+    calibrate(calibration_mode, compiled_cost, x, s, θ, simulation, initial, frozen, case, model_start_h, measurements, dirname(abspath(result_file)))
+    measurements["complete"] = true
+    save_measurements()
+    exit(0)
+end
+
 stage("compile_gradient")
 measurements["gradient_compile_s"] = @elapsed compiled_gradient = profiled_compile("gradient_compile") do
     @compile compile_options = ATL_COMPILE_OPTIONS cost_and_gradient(gradient_arguments(x, s, θ, simulation)..., initial, frozen)

@@ -137,6 +137,10 @@ function (state::CaseState)(simulation)
     return nothing
 end
 
+# Rain mass density for the water paths. P3's liquid on ice counts as rain. A function, not a conditional in the
+# record's @trace block, so the choice is made at trace time.
+rain_density(water) = ATL_P3 ? interior(water.ρqʳ) .+ interior(water.ρqʷⁱ) : interior(water.ρqʳ)
+
 function record_step!(state::CaseState, simulation)
     model = simulation.model
     update_surface_temperature!(state.handles, model.clock.time)
@@ -150,7 +154,7 @@ function record_step!(state::CaseState, simulation)
 
     @trace track_numbers = false if (iteration > 0) & (within == n) & (k <= length(r.L))
         cloud = interior(water.ρqᶜˡ)
-        rain = interior(water.ρqʳ) .+ interior(water.ρqʷⁱ)
+        rain = rain_density(water)
         r.L[k] = 1000 * (column_path(cloud, c.dz) + column_path(rain, c.dz))
         r.D[k] = 1000 * column_path(rain, c.dz)
         r.PWV[k] = column_path(interior(model.moisture_density), c.dz) / 10 + PWV_ABOVE_TOP_CM
@@ -161,6 +165,8 @@ function record_step!(state::CaseState, simulation)
     end
 
     # Radar: record k is at t = 60k s; its samples are at 60k + offset; the last (+20 s) closes it.
+    # The radar operator needs P3's rain size distribution; the one-moment case has no radar records.
+    ATL_P3 || return nothing
     for (n, offset) in enumerate(c.offsets)
         kr = div(iteration - offset, c.steps_per_record)
         @trace track_numbers = false if (iteration - offset > 0) & (mod(iteration - offset, c.steps_per_record) == 0) & (kr <= length(r.L))
@@ -281,6 +287,7 @@ Total loss and its seven blocks.
 function trajectory_loss(records, targets, radar_targets)
     series = (; L = records.L, D = records.D, PWV = records.PWV, base = records.base, top = records.top, clear = records.clear)
     J4, blocks = loss_v2(series, targets; config = LossConfigV2(validate = false))
+    ATL_P3 || return J4, blocks
     v = radar_targets.values
     m = radar_targets.masks
     block(x, y, mask, scale) = sum(ifelse.(mask, ((x .- y) ./ scale) .^ 2, 0)) / max(sum(ifelse.(mask, 1.0, 0.0)), 1)   # a traced Bool mask cannot be summed by Base's Bool reduction

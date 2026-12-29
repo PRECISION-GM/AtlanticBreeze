@@ -2,6 +2,7 @@
 # Reactant compiles run! and manages its time-loop checkpointing automatically.
 #
 # julia +1.13.5 -O0 --project=<env> atlantic_breeze_gradient_test.jl <input> [nx=128] [budget=12] [minutes=90]
+# budget = 0 stores every step for the reverse sweep (no checkpointing): a memory diagnostic for short windows.
 # Short windows are compile/gradient diagnostics, not full-trajectory calibration.
 
 script_start = time_ns()
@@ -27,6 +28,8 @@ include("compile_options.jl")
 # The stock rain tables are constructed once; no table regeneration enters the gradient.
 const P3_ENABLED = findall(p3t_enabled_mask(:warm_rain))
 p3t_assert_mask(p3t_enabled_mask(:warm_rain))
+!ATL_P3 || P3F2_ACTIVATION_READERS_PINNED || isdisjoint(P3_ENABLED, (P3F2_I_TAU, P3F2_I_RAD, P3F2_I_SAT)) ||
+    error("FAIL-CLOSED: activation multipliers are controls but unpinned Breeze code reads the activation fields")
 
 """
     cost(x, s, θ, simulation, initial, frozen)
@@ -48,7 +51,7 @@ function cost(x, s, θ, simulation, initial, frozen)
         view(data, 1, 1, frozen.interior_z, :) .+= increment
     end
     h.sst .= frozen.references.sst .+ s
-    p3t_set_warm_rain!(h.multipliers, θ, frozen.p3_enabled)
+    ATL_P3 && p3t_set_warm_rain!(h.multipliers, θ, frozen.p3_enabled)
 
     for (field, value) in zip(prognostic_fields(model), initial)
         parent(field) .= value
@@ -66,11 +69,27 @@ function cost(x, s, θ, simulation, initial, frozen)
     return J
 end
 
-function cost_and_gradient(x, s, θ, simulation, initial, frozen)
-    mode = Enzyme.set_strong_zero(Enzyme.ReverseWithPrimal)
-    result = Enzyme.gradient(mode, cost, x, s, θ, simulation, Enzyme.Const(initial), Enzyme.Const(frozen))
-    return result.val, result.derivs[1], result.derivs[2], result.derivs[3]
+# The shadows are made outside the compiled program (Oceananigans test/reactant/simulation_gradients.jl), so the
+# program receives dsimulation as an argument instead of building it while tracing. The control shadows are
+# zeroed here; dsimulation must be a fresh `Enzyme.make_zero(simulation)` for every call.
+function cost_and_gradient(x, dx, s, ds, θ, dθ, simulation, dsimulation, initial, frozen)
+    dx .= 0
+    ds .= 0
+    dθ .= 0
+    _, J = Enzyme.autodiff(Enzyme.set_strong_zero(Enzyme.ReverseWithPrimal),
+                           cost, Enzyme.Active,
+                           Enzyme.Duplicated(x, dx),
+                           Enzyme.Duplicated(s, ds),
+                           Enzyme.Duplicated(θ, dθ),
+                           Enzyme.Duplicated(simulation, dsimulation),
+                           Enzyme.Const(initial),
+                           Enzyme.Const(frozen))
+    return J, dx, ds, dθ
 end
+
+# Fresh shadows for one gradient call: device buffers set up between calls, not during stepping.
+gradient_arguments(x, s, θ, simulation) =
+    (x, Enzyme.make_zero(x), s, Enzyme.make_zero(s), θ, Enzyme.make_zero(θ), simulation, Enzyme.make_zero(simulation))
 
 # Case, cloudy initial state, and observation trajectory.
 
@@ -87,7 +106,8 @@ measurements = Dict{String, Any}("julia_version" => string(VERSION), "opt_level"
     "checkpoint_budget" => budget, "loss_window" => minutes < 90 ? "short diagnostic" : "MA30",
     "package_load_s" => (time_ns() - script_start) / 1e9,
     "state_file" => WINDOW_STATE_128, "state_sha256" => WINDOW_STATE_128_SHA256,
-    "compile_pass_set" => ATL_PASS_SET, "mlir_dumps" => false)
+    "compile_pass_set" => ATL_PASS_SET, "oceananigans_compile_helper" => OA_HELPER_PRESENT,
+    "reactant_version" => string(pkgversion(Reactant)), "mlir_dumps" => false)
 
 # Write each completed stage so a later compile or execution failure retains earlier timings.
 function save_measurements()
@@ -108,14 +128,19 @@ stage("build")
 measurements["build_s"] = @elapsed case = build_case_on_device(input; nx, dx,
     state_file = WINDOW_STATE_128, state_sha256 = WINDOW_STATE_128_SHA256, window = 60.0 * minutes)
 Δt = case.config["dt"]
-spec = minutes < 90 ? SpecV21(; width_h = min(5, minutes / 2) / 60) : SpecV21()
+# A short diagnostic window can end before the 12.5 UTC spin-up end, leaving no target window; it starts its
+# targets at the model start instead. Windows that start after 12.5 UTC get the same targets as before.
+epoch = DateTime(case.config["epoch"])
+model_start_h = Dates.hour(epoch) + Dates.minute(epoch) / 60 + case.t0 / 3600
+spec = minutes < 90 ? SpecV21(; width_h = min(5, minutes / 2) / 60, spinup_end_h = min(SpecV21().spinup_end_h, model_start_h)) :
+       SpecV21()
 measurements["objective_setup_s"] = @elapsed objective = freeze_objective(case; Δt, spec)
 ρ = reshape(Array(interior(case.model.dynamics.reference_state.density, 1, 1, :)), 1, 1, :)
 cloud = Array(interior(case.model.microphysical_fields.ρqᶜˡ)) ./ ρ
 measurements["cloudy_cells"] = count(>(1e-5), cloud)
 measurements["cloudy_cells"] > 0 || error("expected cloudy initial state")
 simulation = Simulation(case.model; Δt, stop_time = case.t0 + case.window + last(RADAR_OFFSETS), verbose = false,
-    automatic_differentiation = AutomaticDifferentiation(checkpointing = Reactant.Binomial(budget)))
+    automatic_differentiation = AutomaticDifferentiation(checkpointing = budget > 0 ? Reactant.Binomial(budget) : false))
 simulation.callbacks[:case] = Callback(CaseState(case.handles, objective.constants, objective.records), IterationInterval(1))
 
 initial = map(f -> copy(parent(f)), prognostic_fields(case.model))
@@ -126,39 +151,120 @@ frozen = (; references = case.references, targets = objective.targets, radar_tar
     shape = (Nz, Nknots), interior_z = 6:Nz + 5, Δt, t0 = case.t0, p3_enabled = P3_ENABLED)
 x = Reactant.to_rarray(zeros(length(CONTROL_FIELDS) * Nz * Nknots))
 s = Reactant.to_rarray(zeros(length(case.handles.sst)))
-θ = Reactant.to_rarray(zeros(length(P3_ENABLED)))
+# The one-moment case has no microphysics controls; θ is one unused entry with a zero gradient.
+θ = Reactant.to_rarray(zeros(ATL_P3 ? length(P3_ENABLED) : 1))
 measurements["nz"] = Nz
 measurements["dt_s"] = Δt
 measurements["time_steps"] = round(Int, (case.window + last(RADAR_OFFSETS)) / Δt)
 measurements["forcing_knots"] = Nknots
-measurements["p3_controls"] = [P3T_NAMES[i] for i in P3_ENABLED]
+measurements["microphysics"] = ATL_MICROPHYSICS
+measurements["float_type"] = string(ATL_FT)
+measurements["p3_controls"] = ATL_P3 ? [P3T_NAMES[i] for i in P3_ENABLED] : String[]
 print_compile_options()
 save_measurements()
 
-# Compile the same cost and reverse pass once. No IR dumps or profiler in these timings.
+# ATLANTIC_UNOPTIMIZED_HLO_DIR writes the traced, unoptimized MLIR of the cost and reverse pass and stops before
+# compiling. Reactant ignores @code_hlo's optimize keyword when compile_options is given, so the dump uses
+# the same options with optimization_passes = false.
+unoptimized_hlo_dir = get(ENV, "ATLANTIC_UNOPTIMIZED_HLO_DIR", "")
+if !isempty(unoptimized_hlo_dir)
+    mkpath(unoptimized_hlo_dir)
+    unoptimized_options = Reactant.CompileOptions(; optimization_passes = false,
+                                                    raise = ATL_COMPILE_OPTIONS.raise,
+                                                    raise_first = ATL_COMPILE_OPTIONS.raise_first,
+                                                    sync = ATL_COMPILE_OPTIONS.sync,
+                                                    excluded_passes = ATL_COMPILE_OPTIONS.excluded_passes)
+    stage("unoptimized_hlo_cost")
+    measurements["cost_unoptimized_hlo_s"] = @elapsed cost_module = @code_hlo compile_options = unoptimized_options cost(x, s, θ, simulation, initial, frozen)
+    write(joinpath(unoptimized_hlo_dir, "cost.mlir"), string(cost_module))
+    save_measurements()
+    stage("unoptimized_hlo_gradient")
+    measurements["gradient_unoptimized_hlo_s"] = @elapsed gradient_module = @code_hlo compile_options = unoptimized_options cost_and_gradient(gradient_arguments(x, s, θ, simulation)..., initial, frozen)
+    write(joinpath(unoptimized_hlo_dir, "cost_and_gradient.mlir"), string(gradient_module))
+    measurements["unoptimized_hlo_dir"] = abspath(unoptimized_hlo_dir)
+    measurements["complete"] = true
+    save_measurements()
+    println("UNOPTIMIZED_HLO ", abspath(unoptimized_hlo_dir))
+    exit(0)
+end
+
+# ATLANTIC_MLIR_DUMP_DIR writes the MLIR module before and after each of Reactant's pass pipelines for both
+# compiles (Reactant.MLIR.IR.DUMP_MLIR_ALWAYS). The dumps slow the compile, so these timings are not benchmarks.
+mlir_dump_dir = get(ENV, "ATLANTIC_MLIR_DUMP_DIR", "")
+if !isempty(mlir_dump_dir)
+    Reactant.MLIR.IR.DUMP_MLIR_DIR[] = mkpath(mlir_dump_dir)
+    Reactant.MLIR.IR.DUMP_MLIR_ALWAYS[] = true
+    measurements["mlir_dumps"] = true
+    measurements["mlir_dump_dir"] = abspath(mlir_dump_dir)
+end
+
+# Compile the same cost and reverse pass once. No IR dumps in these timings unless requested above.
+# ATLANTIC_COMPILE_PROFILE_DIR runs each compile under Reactant's host profiler and records its split of
+# compile time into Julia tracing, MLIR pass pipelines, and XLA compilation (microseconds). Off by default
+# so benchmark timings stay comparable; the XSpace traces in <dir>/<name>/plugins/profile open in xprof/Perfetto.
+compile_profile_dir = get(ENV, "ATLANTIC_COMPILE_PROFILE_DIR", "")
+measurements["compile_profiler"] = !isempty(compile_profile_dir)
+
+function profiled_compile(compile, name)
+    isempty(compile_profile_dir) && return compile()
+    trace_directory = mkpath(joinpath(compile_profile_dir, name))
+    compiled, timings = Reactant.Profiler.profile_compile_timings(compile, trace_directory)
+    measurements[name * "_profile"] = Dict("trace_directory" => abspath(trace_directory),
+        "total_compile_us" => timings.total_compile_time_μs, "tracing_us" => timings.tracing_time_μs,
+        "mlir_us" => timings.mlir_time_μs, "xla_us" => timings.xla_time_μs)
+    println(name, " ", timings)
+    return compiled
+end
 
 stage("compile_cost")
-measurements["cost_compile_s"] = @elapsed compiled_cost = @compile compile_options = ATL_COMPILE_OPTIONS cost(x, s, θ, simulation, initial, frozen)
+measurements["cost_compile_s"] = @elapsed compiled_cost = profiled_compile("cost_compile") do
+    @compile compile_options = ATL_COMPILE_OPTIONS cost(x, s, θ, simulation, initial, frozen)
+end
 save_measurements()
+# ATLANTIC_PRIMAL_ONLY stops after the cost compile: a compile test, with no gradient or execution.
+if get(ENV, "ATLANTIC_PRIMAL_ONLY", "false") == "true"
+    measurements["primal_only"] = true
+    measurements["complete"] = true
+    save_measurements()
+    println("PRIMAL_ONLY ", abspath(result_file))
+    exit(0)
+end
 stage("compile_gradient")
-measurements["gradient_compile_s"] = @elapsed compiled_gradient = @compile compile_options = ATL_COMPILE_OPTIONS cost_and_gradient(x, s, θ, simulation, initial, frozen)
+measurements["gradient_compile_s"] = @elapsed compiled_gradient = profiled_compile("gradient_compile") do
+    @compile compile_options = ATL_COMPILE_OPTIONS cost_and_gradient(gradient_arguments(x, s, θ, simulation)..., initial, frozen)
+end
 save_measurements()
 
 # sync=true in ATL_COMPILE_OPTIONS waits for execution; readbacks below are result I/O.
 
 stage("first_execution")
 measurements["cost_first_s"] = @elapsed J = compiled_cost(x, s, θ, simulation, initial, frozen)
-measurements["gradient_first_s"] = @elapsed (J_gradient, gx, gs, gθ) = compiled_gradient(x, s, θ, simulation, initial, frozen)
+# Save the cost before the gradient executes, so it survives a gradient that runs out of memory.
 measurements["J"] = Float64(J)
+save_measurements()
+arguments = gradient_arguments(x, s, θ, simulation)
+measurements["gradient_first_s"] = @elapsed (J_gradient, gx, gs, gθ) = compiled_gradient(arguments..., initial, frozen)
 measurements["J_gradient"] = Float64(J_gradient)
 measurements["primal_abs_difference"] = abs(Float64(J) - Float64(J_gradient))
 measurements["finite_gradient"] = all(isfinite, Array(gx)) && all(isfinite, Array(gs)) && all(isfinite, Array(gθ))
 measurements["gradient_norms"] = [sqrt(sum(abs2, Array(g))) for g in (gx, gs, gθ)]
+# Where non-finite entries sit: per forcing control field and knot, per SST entry, per P3 control.
+measurements["gradient_nonfinite"] = [count(!isfinite, Array(g)) for g in (gx, gs, gθ)]
+forcing_gradient = reshape(Array(gx), Nz, Nknots, length(CONTROL_FIELDS))
+measurements["forcing_gradient_nonfinite_by_field"] = Dict(String(name) => count(!isfinite, forcing_gradient[:, :, i])
+                                                           for (i, name) in enumerate(keys(CONTROL_FIELDS)))
+measurements["forcing_gradient_nonfinite_by_knot"] = [count(!isfinite, forcing_gradient[:, n, :]) for n in 1:Nknots]
+measurements["forcing_gradient_nonfinite_by_level"] = [count(!isfinite, forcing_gradient[k, :, :]) for k in 1:Nz]
+measurements["sst_gradient"] = Array(gs)
+measurements["p3_gradient"] = Array(gθ)
 save_measurements()
 
 stage("warm_execution")
 measurements["cost_warm_s"] = [(@elapsed compiled_cost(x, s, θ, simulation, initial, frozen)) for _ in 1:3]
-measurements["gradient_warm_s"] = [(@elapsed compiled_gradient(x, s, θ, simulation, initial, frozen)) for _ in 1:3]
+measurements["gradient_warm_s"] = map(1:3) do _
+    arguments = gradient_arguments(x, s, θ, simulation)
+    @elapsed compiled_gradient(arguments..., initial, frozen)
+end
 try
     statistics = Reactant.XLA.allocatorstats()
     measurements["peak_device_bytes"] = statistics.peak_bytes_in_use

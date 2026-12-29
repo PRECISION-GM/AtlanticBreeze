@@ -28,7 +28,11 @@ const P3T_PINNED_SHA = Dict(
 let dir = joinpath(dirname(pathof(Breeze)), "Microphysics", "PredictedParticleProperties")
     for (f, want) in P3T_PINNED_SHA
         got = bytes2hex(open(SHA.sha256, joinpath(dir, f)))
-        got == want || error("FAIL-CLOSED: pinned P3 source $f has sha256 $got, the runtime parameter wiring was derived from $want")
+        got == want && continue
+        message = "pinned P3 source $f has sha256 $got, the runtime parameter wiring was derived from $want"
+        # Engineering runs on other Breeze checkouts only: the wiring is unverified there.
+        get(ENV, "ATLANTIC_ALLOW_P3_SOURCE_DRIFT", "false") == "true" || error("FAIL-CLOSED: ", message)
+        println("P3_SOURCE_DRIFT ", message)
     end
 end
 # ---- which registry row lives where ----
@@ -69,12 +73,18 @@ const P3T_FORWARD_FIRST = (:prognostic_vapor_excess_adjustment, :gate_prognostic
 for f in P3T_FORWARD_FIRST
     @eval @inline PPP.$f(t::TracedProcessRate, args...) = PPP.$f(getfield(t, :base), args...)
 end
+# Newer Breeze (main, Dec 2026) only: the stage's vapor-excess tendency, zero for DiagnosticVaporExcess and
+# otherwise reading sink_limiting_timescale, which is not calibrated (p3_registry.tsv).
+if isdefined(PPP, :stage_vapor_excess_tendency)
+    @eval @inline PPP.stage_vapor_excess_tendency(t::TracedProcessRate, args...) =
+        PPP.stage_vapor_excess_tendency(getfield(t, :base), args...)
+end
 @inline PPP.p3_vapor_excess_tendency_fields(G, t::TracedProcessRate) = PPP.p3_vapor_excess_tendency_fields(G, getfield(t, :base))
 @inline PPP.write_vapor_excess_diagnostic!(μ, i, j, k, grid, t::TracedProcessRate, ℳ) =
     PPP.write_vapor_excess_diagnostic!(μ, i, j, k, grid, getfield(t, :base), ℳ)
 @inline PPP.add_vapor_excess_tendency!(G, i, j, k, grid, t::TracedProcessRate, result) =
     PPP.add_vapor_excess_tendency!(G, i, j, k, grid, getfield(t, :base), result)
-let known = Set((P3T_FORWARD_FIRST..., :p3_vapor_excess_tendency_fields, :write_vapor_excess_diagnostic!, :add_vapor_excess_tendency!,
+let known = Set((P3T_FORWARD_FIRST..., :p3_vapor_excess_tendency_fields, :write_vapor_excess_diagnostic!, :add_vapor_excess_tendency!, :stage_vapor_excess_tendency,
         :summary, :show, :ProcessRate, :NumericalFloors, :convert)),
     found = Set(m.name for m in InteractiveUtils.methodswith(PPP.ProcessRate, PPP))
     isempty(setdiff(found, known)) || error("FAIL-CLOSED: pinned P3 methods dispatch on ProcessRate without a TracedProcessRate forward: $(collect(setdiff(found, known)))")

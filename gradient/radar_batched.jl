@@ -57,7 +57,7 @@ function batched_power_moments(ρ, T, Lc, Nc, Lr, Nr, w, σu², p)
     # rain_moments
     λ³r = clamp.(π * ρw .* max.(Nr, zero.(Nr)) ./ max.(Lr, p.mass_floor .* ρ), p.minimum_rain_slope^3, p.maximum_rain_slope^3)
     λr = cbrt.(λ³r)
-    Zr = 720 .* RadarOperator.positive_part.(Lr) ./ (π * ρw .* λ³r)
+    Zr = p.rain_reflectivity_factor .* RadarOperator.positive_part.(Lr) ./ (π * ρw .* λ³r)
     cr = p.rain_fall_speed_multiplier .* (p.reference_air_density ./ max.(ρ, p.minimum_fall_speed_air_density)) .^ p.density_correction_exponent
     nd = ndims(λr) + 1
     node(v) = reshape(collect(Float64, v), ntuple(_ -> 1, nd - 1)..., length(v))      # gl_x/gl_w are tuples
@@ -127,6 +127,7 @@ end
 function close_radar_record_batched!(r, k, m, c)
     law = p3f2_law(m[P3F2_LAW_IDX])
     p = radar_parameters(; scattering = c.scattering, doppler_sign = c.doppler_sign, quadrature_points = 96,
+                         rain_shape = ATL_RAIN_SHAPE,
                          fall_scales = law.a, fall_exponents = law.e, fall_transition_diameters = law.d,
                          fall_plateau = law.plateau, rain_fall_speed_multiplier = m[P3T_I_JOINT],
                          dispersion_number_coefficient = 5.714e-10 * m[P3T_I_CL1],

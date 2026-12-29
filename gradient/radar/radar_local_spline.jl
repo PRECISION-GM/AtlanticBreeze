@@ -153,6 +153,7 @@ function radar_parameters(; smooth::Bool = false, scattering = nothing, quadratu
         fall_scales = (4579.5, 49.62, 17.32), fall_exponents = (2 / 3, 1 / 3, 1 / 6),
         fall_transition_diameters = (134.43e-6, 1511.64e-6, 3477.84e-6), fall_plateau = 9.17,
         gunn_kinzer_water_density = 997.0,
+        rain_shape = 0.0,                                    # μ of the rain sizes D^μ exp(-λ D); 0 = P3 (exponential)
         rain_fall_speed_multiplier = 1.0,                    # operator-side multiplier (1 = P3)
         cloud_fall_speed_multiplier = 1.0,
         reference_air_density = 100000 / (8.314462618 / 0.02897 * 273.15),   # ProcessRate: 1000 hPa, 0 C, dry air
@@ -172,9 +173,14 @@ function radar_parameters(; smooth::Bool = false, scattering = nothing, quadratu
         softclamp_width = 0.1,                               # in ln(lambda^3) (and x10 in mu)
         softmin_power = 32.0,                                # soft-min of fall-speed branches
         minimum_width = 1e-4)                                # m/s, floor inside sqrt
-    x, w = gauss_laguerre(quadrature_points, 6)
+    # Rain is carried with P3's slope λʳ, which sets the mean drop mass; the slope of the sizes is slope_ratio λʳ.
+    # The nodes are λʳ D, and the reflectivity is rain_reflectivity_factor times N / λʳ^6. For μ = 0 the ratio is 1 and the factor is 720.
+    slope_ratio = cbrt((rain_shape + 1) * (rain_shape + 2) * (rain_shape + 3) / 6)
+    rain_reflectivity_factor = prod(rain_shape + n for n in 1:6) / slope_ratio^6
+    x, w = gauss_laguerre(quadrature_points, 6 + rain_shape)
+    x = x ./ slope_ratio
     scattering = scattering === :mie ? scattering_table() : scattering
-    return (; smooth, scattering, gl_x = x, gl_w = w, liquid_water_density, gravitational_acceleration,
+    return (; smooth, scattering, gl_x = x, gl_w = w, rain_shape, rain_reflectivity_factor, liquid_water_density, gravitational_acceleration,
         fall_scales, fall_exponents, fall_transition_diameters, fall_plateau, gunn_kinzer_water_density,
         rain_fall_speed_multiplier, cloud_fall_speed_multiplier, reference_air_density, density_correction_exponent,
         minimum_fall_speed_air_density, minimum_rain_slope, maximum_rain_slope,
@@ -223,7 +229,7 @@ end
 @inline rain_fall_speed(D, p) = p.smooth ? rain_fall_speed_smooth(D, p) : rain_fall_speed_hard(D, p)
 
 # ------------------------------------------------------------------------------------------------------------
-# Rain: exponential N(D) = N0 exp(-lambda D). Inputs are absolute contents: Lr [kg/m3], Nr [1/m3], rho [kg/m3].
+# Rain: N(D) = N0 D^mu exp(-c lambda D), exponential (mu = 0, c = 1) by default. Inputs are absolute contents: Lr [kg/m3], Nr [1/m3], rho [kg/m3].
 # Returns (Z [m^6/m^3 = m^3], reflectivity-weighted mean fall speed, reflectivity-weighted mean square fall speed).
 # ------------------------------------------------------------------------------------------------------------
 @inline function rain_slope_cubed(ρ, Lr, Nr, p)
@@ -244,8 +250,8 @@ end
 @inline function rain_moments(ρ, Lr, Nr, p)
     λ³ = rain_slope_cubed(ρ, Lr, Nr, p)
     λ = cbrt(λ³)
-    # P3 bounded number: N = L lambda^3 / (pi rho_w) (equal to Nr when the clamp is inactive); Z = Gamma(7) N / lambda^6
-    Z = 720 * positive_part(Lr) / (π * p.liquid_water_density * λ³)
+    # P3 bounded number: N = L lambda^3 / (pi rho_w) (equal to Nr when the clamp is inactive); Z = Gamma(7) N / lambda^6 for exponential rain
+    Z = p.rain_reflectivity_factor * positive_part(Lr) / (π * p.liquid_water_density * λ³)
     c = p.rain_fall_speed_multiplier * (p.reference_air_density / max(ρ, p.minimum_fall_speed_air_density))^p.density_correction_exponent
     m1 = zero(λ)
     m2 = zero(λ)

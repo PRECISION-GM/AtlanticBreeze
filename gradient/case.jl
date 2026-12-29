@@ -107,6 +107,8 @@ if !isempty(ATL_RAIN_FALL_FLOOR)
     end
 end
 
+include("rain_size_distribution.jl")
+
 function case_scalar_advection(microphysics)
     schemes = L.scalar_advection_schemes(5, microphysics, :qᵛ; bounded_condensates = ATL_SCALAR_LIMITERS == "all")
     ATL_SCALAR_LIMITERS == "none" || return schemes
@@ -149,6 +151,7 @@ function build_case(input; nx, state_file, state_sha256, dx = 100.0, window = 54
     if ATL_P3
         aerosol = L.lasso_aerosol(; setting = :aer1, reference_density = density[1], maximum_supersaturation = 0.003)
         stock_microphysics = P3Microphysics(; cloud = L.CloudDroplets(; number_concentration = 75e6), aerosol)
+        ATL_RAIN_SHAPE == 0 || (stock_microphysics = with_rain_shape(stock_microphysics, ATL_RAIN_SHAPE))
         microphysics = p3t_wrap(stock_microphysics, multipliers)
     else
         OneMoment = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt).OneMomentCloudMicrophysics

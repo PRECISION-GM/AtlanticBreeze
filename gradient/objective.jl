@@ -254,6 +254,7 @@ pick_column(j, k, new, old) = ifelse(j == k, new, old)
 function close_radar_record!(r, k, m, c)
     law = p3f2_law(m[P3F2_LAW_IDX])           # the model's candidate fall law (declared extension)
     p = radar_parameters(; scattering = c.scattering, doppler_sign = c.doppler_sign, quadrature_points = 96,
+                         rain_shape = ATL_RAIN_SHAPE,
                          fall_scales = law.a, fall_exponents = law.e, fall_transition_diameters = law.d,
                          fall_plateau = law.plateau, rain_fall_speed_multiplier = m[P3T_I_JOINT],
                          dispersion_number_coefficient = 5.714e-10 * m[P3T_I_CL1],

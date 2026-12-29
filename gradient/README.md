@@ -172,6 +172,7 @@ Diagnostic switches, all off by default:
 | `ATLANTIC_STAGE_ROUNDING=stochastic` | Float32 only: round each stage update randomly so tendencies below one ulp per step are kept on average; the default `nearest` drops them |
 | `ATLANTIC_STAGE_ROUNDING_SEED` | Random sequence used by the stochastic stage rounding (default 0) |
 | `ATLANTIC_OBJECTIVE_PROTOCOL=pilot60` | Use 30 min water, geometry and PWV averages with 60% of their minutes instead of the default `strict` 95%; changes the loss |
+| `ATLANTIC_CALIBRATION` | `p3`, `forcing` or `joint` fits controls, `evaluate` runs saved ones; the options are described in `calibrate.jl` |
 | `ATLANTIC_RAIN_SHAPE` | P3 only: gamma shape μ of the rain sizes in the fall speeds, evaporation and radar operator; default 0 is P3's exponential rain; changes the model |
 | `ATLANTIC_RAIN_EVAPORATION_NUMBER` | P3 only: γ in dn/n = γ dq/q, the drops lost as rain evaporates; default 1 is P3; changes the model |
 | `ATLANTIC_UNOPTIMIZED_HLO_DIR` | Write the traced, unoptimized MLIR of cost and gradient, then stop |

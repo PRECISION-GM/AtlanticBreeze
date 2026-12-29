@@ -5,6 +5,11 @@
 # step lengths. "evaluate" runs the baseline and the controls saved in ATLANTIC_CALIBRATION_CONTROLS (colon-separated
 # best.jls files) forward only, for other rounding seeds and for a longer window whose second part was not fitted.
 #
+# ATLANTIC_CALIBRATION_FITTED_MINUTES (default 90) is the length of the fitted window; later minutes are held out.
+# ATLANTIC_CALIBRATION_P3 (default all 17) names the P3 multipliers to fit, separated by commas.
+# ATLANTIC_CALIBRATION_FORCING_SMOOTHING (m, default 0) is the standard deviation in height of the Gaussian that smooths
+# every change of the forcing. The gradient is resolved by level, and unsmoothed steps make profiles jagged.
+#
 # The host sees only controls, gradients and records between runs. Files in <result directory>/calibration:
 #   setup.jls            observations, targets of each scoring window, coordinates, bounds and control names
 #   evaluation_NNN.jls   controls, cost, loss blocks and minute records of one forward run
@@ -28,6 +33,13 @@ const SMALLEST_SCALE = 0.01
 # Runs that differ only in their rounding seed differ by about 0.003 in the cost; a smaller decrease is not kept.
 const COST_MARGIN = 0.01
 
+const FITTED_MINUTES = parse(Int, get(ENV, "ATLANTIC_CALIBRATION_FITTED_MINUTES", "90"))
+const FORCING_SMOOTHING = parse(Float64, get(ENV, "ATLANTIC_CALIBRATION_FORCING_SMOOTHING", "0"))
+const FITTED_P3_NAMES = split(get(ENV, "ATLANTIC_CALIBRATION_P3", join([P3T_NAMES[i] for i in P3_ENABLED], ',')), ','; keepempty = false)
+const FITTED_P3 = [P3T_NAMES[i] in FITTED_P3_NAMES for i in P3_ENABLED]
+count(FITTED_P3) == length(FITTED_P3_NAMES) || error("ATLANTIC_CALIBRATION_P3 names an unknown or disabled control: $FITTED_P3_NAMES")
+FORCING_SMOOTHING >= 0 || error("ATLANTIC_CALIBRATION_FORCING_SMOOTHING=$FORCING_SMOOTHING m must not be negative")
+
 p3_bounds() = (max.(-2 .* P3T_PRIOR_SIGMA[P3_ENABLED], log.(P3T_MULT_LO[P3_ENABLED])),
                min.(2 .* P3T_PRIOR_SIGMA[P3_ENABLED], log.(P3T_MULT_HI[P3_ENABLED])))
 
@@ -40,17 +52,33 @@ function bounded_direction(gradient, step)
     return -step .* gradient ./ (abs.(gradient) .+ typical)
 end
 
-function descent_direction(arm, gradient, Nz, Nknots)
+# Weights S of a Gaussian mean over height, with each level counted by its thickness. Rows sum to one, so a smoothed
+# step is never larger than the unsmoothed one.
+function height_smoothing(z, faces, width)
+    width == 0 && return Float64.(z .== z')
+    weights = exp.(-((z .- z') ./ width) .^ 2 ./ 2) .* diff(faces)'
+    return weights ./ sum(weights; dims = 2)
+end
+
+# With x = S c the gradient with respect to c is Sᵀ ∂J/∂x, so stepping c along its own descent direction and applying S
+# still lowers the cost.
+function smooth_direction(gradient, step, S)
+    Nknots = length(gradient) ÷ size(S, 1)
+    coefficients = S' * reshape(gradient, :, Nknots)
+    return vec(S * reshape(bounded_direction(vec(coefficients), step), :, Nknots))
+end
+
+function descent_direction(arm, gradient, Nz, Nknots, S)
     direction = map(zero, gradient)
     if arm in ("forcing", "joint")
         for (i, step) in enumerate(FORCING_STEP)
             entries = (i - 1) * Nz * Nknots + 1:i * Nz * Nknots
-            direction.x[entries] .= bounded_direction(gradient.x[entries], step)
+            direction.x[entries] .= smooth_direction(gradient.x[entries], step, S)
         end
         direction.s .= bounded_direction(gradient.s, SST_STEP)
     end
     if arm in ("p3", "joint")
-        direction.θ .= bounded_direction(gradient.θ, P3_STEP)
+        direction.θ .= bounded_direction(gradient.θ .* FITTED_P3, P3_STEP)
     end
     return direction
 end
@@ -102,7 +130,7 @@ Targets for the records `minutes` of the run, frozen from the observations as if
 no averaging window crosses its edges.
 """
 function scoring_window(name, minutes, start_h, radar)
-    targets, information = freeze_targets(read_observations(OBS_FILE), start_h + first(minutes) / 60, length(minutes), SpecV21())
+    targets, information = freeze_targets(read_observations(OBS_FILE), start_h + first(minutes) / 60, length(minutes), SpecV21(; protocol = OBJECTIVE_PROTOCOL))
     return (; name, minutes, targets, information, radar = map(group -> map(a -> a[:, minutes], group), radar))
 end
 
@@ -122,10 +150,13 @@ function calibrate(mode, compiled_cost, x, s, θ, simulation, initial, frozen, c
     Nminutes = length(state.records.L)
     began = time()
 
-    # Scoring windows. Only the first 90 minutes are fitted.
+    S = height_smoothing(case.z, case.faces, FORCING_SMOOTHING)
+
+    # Scoring windows. Only the first is fitted, so a fit must not run past it.
+    mode == "evaluate" || Nminutes == FITTED_MINUTES || error("a fit of $FITTED_MINUTES minutes cannot use a run of $Nminutes minutes")
     radar = map(group -> map(Array, group), frozen.radar_targets)
-    windows = [scoring_window("fitted", 1:90, start_h, radar)]
-    Nminutes >= 180 && push!(windows, scoring_window("held out", 91:180, start_h, radar))
+    windows = [scoring_window("fitted", 1:FITTED_MINUTES, start_h, radar)]
+    Nminutes >= FITTED_MINUTES + 60 && push!(windows, scoring_window("held out", FITTED_MINUTES+1:Nminutes, start_h, radar))
 
     observations = read_observations(OBS_FILE)
     observed = findall(h -> start_h - 1e-6 <= h <= start_h + Nminutes / 60 + 1e-6, observations.hour)
@@ -139,6 +170,9 @@ function calibrate(mode, compiled_cost, x, s, θ, simulation, initial, frozen, c
                  reference_forcing = map(a -> Float64.(Array(a)[1, 1, frozen.interior_z, :]), frozen.references.series),
                  reference_sst = Array(frozen.references.sst), forcing_step = FORCING_STEP, forcing_bound = FORCING_BOUND,
                  sst_step = SST_STEP, sst_bound = SST_BOUND, p3_step = P3_STEP, p3_bounds = (lower, upper),
+                 fitted_p3 = FITTED_P3, forcing_smoothing = FORCING_SMOOTHING, radar_scales = RADAR_SCALES,
+                 objective_protocol = OBJECTIVE_PROTOCOL,
+                 rain_shape = ATL_RAIN_SHAPE, rain_evaporation_number = ATL_RAIN_EVAPORATION_NUMBER,
                  radar_heights = radar_file.z_m[gates], radar, windows,
                  observations = map(a -> a isa AbstractVector && length(a) == length(observations.hour) ? a[observed] : a, observations),
                  aerosol = "prognostic (aer1)", float_type = string(ATL_FT), seed = Int(ATL_STAGE_ROUNDING_SEED),
@@ -163,7 +197,7 @@ function calibrate(mode, compiled_cost, x, s, θ, simulation, initial, frozen, c
         records = map(Array, NamedTuple{record_names}(state.records))
         scores = [score(records, window) for window in windows]
         # The host scores must reproduce the compiled cost when the window is the one the run was compiled for.
-        Nminutes == 90 && !isapprox(scores[1].J, J_run; rtol = 1e-6) && @warn "host and compiled costs differ" J_run scores[1].J
+        Nminutes == FITTED_MINUTES && !isapprox(scores[1].J, J_run; rtol = 1e-6) && @warn "host and compiled costs differ" J_run scores[1].J
         file = numbered("evaluation")
         serialize(file, (; label, iteration, scale, predicted, controls, J = J_run, scores, window_names = [w.name for w in windows], records, seconds))
         @printf "EVALUATION %-10s iteration=%d scale=%.4g J=%.5f predicted change=%.4f (%.0f s)\n" label iteration scale J_run predicted seconds
@@ -215,7 +249,7 @@ function calibrate(mode, compiled_cost, x, s, θ, simulation, initial, frozen, c
                                     "norms" => [sqrt(sum(abs2, g)) for g in gradient]))
         nonfinite == 0 || error("nonfinite gradient at iteration $iteration")
 
-        direction = descent_direction(mode, gradient, Nz, Nknots)
+        direction = descent_direction(mode, gradient, Nz, Nknots, S)
         function trial(α)
             candidate = step_controls(controls, direction, α, Nz, Nknots)
             predicted = sum(sum(g .* (new .- old)) for (g, new, old) in zip(gradient, candidate, controls))

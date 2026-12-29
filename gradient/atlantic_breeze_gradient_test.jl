@@ -243,6 +243,16 @@ function profiled_compile(compile, name)
     return compiled
 end
 
+# ATLANTIC_ADJOINT_FRAMES=gradient, state or check saves slices of the state adjoint through the window, then stops.
+adjoint_frames_mode = get(ENV, "ATLANTIC_ADJOINT_FRAMES", "")
+if !isempty(adjoint_frames_mode)
+    include("adjoint_frames.jl")
+    adjoint_frames(adjoint_frames_mode, x, s, θ, simulation, initial, frozen, case, measurements, dirname(abspath(result_file)))
+    measurements["complete"] = true
+    save_measurements()
+    exit(0)
+end
+
 stage("compile_cost")
 measurements["cost_compile_s"] = @elapsed compiled_cost = profiled_compile("cost_compile") do
     @compile compile_options = ATL_COMPILE_OPTIONS cost(x, s, θ, simulation, initial, frozen)
